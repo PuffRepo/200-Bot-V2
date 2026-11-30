@@ -35,7 +35,37 @@ class TablePublisher:
 
     def pending(self):
         with self.store.connect() as db:
-            return [r[0] for r in db.execute("SELECT p.table_id FROM table_publications p JOIN tables t ON t.id=p.table_id WHERE t.status='applied' AND (p.results_id IS NULL OR p.mmr_id IS NULL) ORDER BY p.table_id")]
+            return [r[0] for r in db.execute("""SELECT p.table_id FROM table_publications p
+                JOIN tables t ON t.id=p.table_id WHERE t.status='applied'
+                AND (p.results_id IS NULL OR p.mmr_id IS NULL OR p.results_state='refresh') ORDER BY p.table_id""")]
+
+    async def _refresh_results(self, channel, table, job, rows):
+        table_id, message_id, revision = table['id'], job['results_id'], job['results_started']
+        if not message_id or not revision:
+            raise LabError('Result refresh is missing its recorded message or revision.')
+        message=await channel.fetch_message(message_id)
+        marker=f'200 Lounge V2 | Table {table_id} | results'
+        if (message.id!=message_id or message.author.id!=self.bot.user.id or message.channel.id!=channel.id
+                or len(message.embeds)!=1 or getattr(message.embeds[0].footer,'text',None)!=marker):
+            raise LabError('Refusing to edit a message that is not the recorded bot results post.')
+        png=await asyncio.to_thread(render_results,table_id,table['format_size'],table['tier'],
+                                    table['scores'],rows,results_date(table['created_at']))
+        state_guard="""table_id=? AND channel_id=? AND results_id=? AND results_state='refresh'
+            AND results_started=? AND EXISTS (SELECT 1 FROM tables t WHERE t.id=table_id AND t.status='applied')"""
+        identity=(table_id,channel.id,message_id,revision)
+        with self.store.connect() as db:
+            current=db.execute('SELECT 1 FROM table_publications WHERE '+state_guard,identity).fetchone()
+        if not current:
+            raise LabError('Result changed during refresh. Check its current state before retrying.')
+        embed=message.embeds[0].copy()
+        embed.set_image(url='attachment://results.png')
+        # Replace the attachment in the same message, so a transport retry cannot make a second post.
+        await message.edit(embed=embed,attachments=[],file=discord.File(BytesIO(png),filename='results.png'),
+                           allowed_mentions=discord.AllowedMentions.none())
+        with self.store.connect() as db:
+            updated=db.execute("UPDATE table_publications SET results_state='sent' WHERE "+state_guard,identity).rowcount
+        if not updated:
+            raise LabError('Result changed while the Discord edit was in progress.')
 
     async def publish(self,table_id):
         async with self.lock:
@@ -61,6 +91,9 @@ class TablePublisher:
                 rows.append({'name':e['name'],'country_code':countries.get(e['user_id'],''),'before':e['before_mmr'],'after':e['after_mmr'],
                              'applied_delta':e['applied_delta'],'kind':e['kind'],'rank':rank_for_mmr(policy,e['after_mmr'])})
             for part in ('results','mmr'):
+                if part=='results' and job['results_state']=='refresh':
+                    await self._refresh_results(channel,table,job,rows)
+                    continue
                 if job[part+'_id']:continue
                 marker=f'200 Lounge V2 | Table {table_id} | {part}'
                 if job[part+'_state']=='sending':

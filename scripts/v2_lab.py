@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from v2.table_publication import TablePublisher
 from v2.moderation import Moderation
 from v2.loss_reductions import LossReductions
+from v2.score_swaps import ScoreSwaps
 from v2.flag_requests import FlagRequests,country_choices,country_label
 from v2.statistics import snapshot as statistics_snapshot, player_statistics
 from v2.member_sync import MemberSync
@@ -92,6 +93,7 @@ async def serve_lab(token: str, runtime=None) -> int:
     members=MemberSync(store,ratings,moderation,bot,runtime) if runtime else None
     reductions=LossReductions(store)
     flag_requests=FlagRequests(store)
+    score_swaps=ScoreSwaps(store)
     def command_name(name):
         if not production:return name
         return {'v2country':'set_country','v2reduceloss':'reduce_loss','v2strikes':'strike_summary','v2mystrikes':'strikes','v2mmrdeduct':'mmr_penalty','v2setname':'set_player_name','v2fixroles':'fix_roles'}.get(name,name.removeprefix('v2'))
@@ -495,6 +497,66 @@ async def serve_lab(token: str, runtime=None) -> int:
         except discord.HTTPException:
             store.cancel_table(table_id,ctx.author.id,'Preview delivery failed')
             raise
+
+    @bot.slash_command(name=command_name('v2swapscore'), description='Swap two teammates’ points on a published table', guild_ids=[LAB_GUILD_ID])
+    async def v2swapscore(ctx: discord.ApplicationContext,
+                          player1: discord.Option(str, 'First exact name on the result', max_length=32),
+                          player2: discord.Option(str, 'Second exact name on the result', max_length=32),
+                          mogi_id: discord.Option(int, 'V2 table ID', min_value=1),
+                          reason: discord.Option(str, 'Reason for the correction', min_length=1, max_length=200)):
+        if not reporter(ctx):
+            return await ctx.respond('Reporter/staff permission required in a configured channel.',ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        def require_channel(tier,is_staff):
+            if production:
+                route=runtime['tiers'][tier]
+                if ctx.channel_id not in (route['submission_channel_id'],route['results_channel_id']) and not (
+                    is_staff and ctx.channel_id==DEBUG_CHANNEL_ID
+                ):
+                    raise LabError('Use the table’s configured tier submission or results channel.')
+
+        async def swap_preview(allow_other):
+            result=await asyncio.to_thread(score_swaps.preview,mogi_id,ctx.author.id,player1,player2,reason,allow_other=allow_other)
+            require_channel(result['tier'],allow_other)
+            lines='\n'.join(f"{discord.utils.escape_markdown(change['name'])}: {change['before']} → {change['after']}"
+                            for change in result['changes'])
+            result['content']=f"**Swap teammate scores on table #{mogi_id}?**\n{lines}\nTeam totals and MMR will stay unchanged."
+            return result
+
+        try:
+            preview=await swap_preview(staff(ctx))
+            await publisher.destination(preview['tier'])
+        except LabError as error:
+            return await reply_error(ctx,error)
+
+        def authorized(interaction):
+            return interaction.channel_id==ctx.channel_id and ui_reporter(interaction)
+
+        async def refresh():
+            return await swap_preview(staff(ctx))
+
+        async def approve(interaction,reviewed):
+            actor=SimpleNamespace(guild_id=interaction.guild_id,channel_id=interaction.channel_id,author=interaction.user)
+            if not authorized(interaction) or interaction.user.id!=ctx.author.id:
+                raise LabError('Only the authorized Reporter or staff member who opened this preview can confirm.')
+            allow_other=staff(actor)
+            require_channel(reviewed['tier'],allow_other)
+            await asyncio.to_thread(score_swaps.apply,mogi_id,interaction.user.id,player1,player2,reason,
+                                    reviewed['digest'],allow_other=allow_other,tier=reviewed['tier'])
+            try:
+                await publisher.publish(mogi_id)
+                delivery=' The results post was updated.'
+            except Exception as error:
+                print(f'Score swap on table #{mogi_id}: result refresh pending ({type(error).__name__}).',flush=True)
+                delivery=f' Results post refresh pending; staff can run /{command_name("v2publishretry")} for table #{mogi_id}.'
+            return f'Table #{mogi_id}: scores swapped. MMR unchanged.'+delivery
+
+        async def reject(interaction):
+            return 'Score swap canceled. No changes made.'
+
+        view=ReviewButtons(ctx.author.id,authorized,preview,refresh,approve,reject,
+                           approve_label='Confirm swap',reject_label='Cancel')
+        await send_panel(ctx,(preview,view))
 
     @bot.slash_command(name=command_name("v2publishretry"), description="Retry applied table result delivery only", guild_ids=[LAB_GUILD_ID])
     async def v2publishretry(ctx: discord.ApplicationContext, table_id: int):
@@ -979,7 +1041,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         try:
             await bot.sync_commands(
                 commands=[v2country, v2status, v2verify, v2name, v2flag, v2pending, v2review, v2strike,
-                          v2table, v2mmrdeduct, v2reduceloss, v2stats, v2tables, v2tableview,
+                          v2table, v2swapscore, v2mmrdeduct, v2reduceloss, v2stats, v2tables, v2tableview,
                           v2mmrpreview, v2strikes, *([] if production else [v2seasonstart]), v2ratings,
                           v2ratingpreview, *([] if production else [v2fixturecase]),
                           v2tableflag, v2flagresolve, v2reversalrequest, v2reversalpreview,

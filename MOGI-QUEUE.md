@@ -26,3 +26,11 @@ V2 does not track races or automatically open a second queue after race 8. Ask a
 If the queue needs to be taken offline, unset `LOUNGE_MOGI_QUEUE_ENABLED` (or set it to `0`) and redeploy. Tell players which tool to use for new mogis and record any ongoing lineup first; the rollback does not move it to MogiBot. Keep the existing persistent database and do not restore an old backup just to disable queues. `/table` remains available for real matches already played.
 
 The [200 Lounge joining rules](https://github.com/PuffRepo/200-lounge.com/blob/codex/s9-website-review/public/rules/en.md#iv-joining-an-event) describe the hosted workflow. The older [MogiBot source](https://github.com/255MP/mogibot/tree/master) describes the queue commands and FIFO behavior, and delegates team randomization to another bot. V2 implements the workflow directly.
+
+## Correct two teammate scores after publication
+
+Use `/swapscore player1:<name> player2:<name> mogi_id:<V2 table ID> reason:<reason>` in the table's configured tier submission or results channel. Use the exact names displayed on the recorded table, even if a player has since renamed. The submitting Reporter or staff can review and confirm the swap. Staff can also do it in the configured debug channel. In the lab, use `/v2swapscore`.
+
+A confirmed swap updates both players' individual score statistics and refreshes the original results image. It records the old and new scores and leaves team totals and the MMR ledger unchanged. If the post edit fails, staff can retry it using `/publishretry` with that table ID; do not submit the table again.
+
+For unconfirmed tables, cancel the old preview and submit corrected scores. For players on different teams, disputes, or swaps that would change an original placement MMR, use the existing staff correction workflow.
