@@ -45,11 +45,11 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             enabled=await self.construct('production')
         self.assertNotIn('mogi',disabled)
         self.assertIn('table',disabled)
-        self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','d','dropall','da','list','l','s','lu',
+        self.assertEqual(enabled-disabled,{'mogi','start','can','c','canhost','ch','drop','d','dropall','da','list','l','s','lu',
             'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','esn','p','next','notify','remove','r'})
         mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
         self.assertEqual({c.name for c in mogi.subcommands},
-                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups','esn','room','finish','recruit'})
+                         {'start','join','can','canhost','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups','esn','room','finish','recruit'})
 
     async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
         async def exercise(bot,runtime):
@@ -70,6 +70,8 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             with queues.store.connect() as db:
                 db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
                                [(i,'Player '+str(i)) for i in range(101,114)])
+            started_at=queues.clock()
+            queues.clock=lambda:started_at
             queues.start(202,101)
             queues.join(202,101)
             queues.start(200,102)
@@ -84,6 +86,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ctx.followup.send.call_args.kwargs['ephemeral'])
             await commands['votes'].callback(ctx)
             self.assertIn('3v3: 1',ctx.followup.send.call_args.args[0])
+            queues.clock=lambda:started_at+15
             await commands['da'].callback(ctx)
             self.assertEqual(queues.lineup(202)['players'],[])
             self.assertEqual(len(queues.lineup(200)['players']),12)

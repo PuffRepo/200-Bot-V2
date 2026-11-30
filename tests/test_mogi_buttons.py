@@ -1,0 +1,155 @@
+"""Exercise queue and vote buttons using real Pycord components and fake Discord I/O."""
+
+import importlib.util
+from types import SimpleNamespace
+import time
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from v2.lab_store import LabError
+
+
+@unittest.skipUnless(importlib.util.find_spec('discord'), 'Install Pycord to check Discord queue buttons')
+class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import discord
+        from v2.mogi_discord import register_mogi
+
+        self.bot = discord.Bot()
+        self.addAsyncCleanup(self.bot.close)
+        self.open_mogi = {'id': 11, 'channel_id': 200, 'state': 'open', 'players': []}
+        self.joined_mogi = {
+            **self.open_mogi,
+            'players': [{'user_id': 101, 'name': 'Beltran900', 'mmr': 900}],
+        }
+        self.queues = SimpleNamespace(
+            start=Mock(return_value=self.open_mogi),
+            join=Mock(return_value=self.joined_mogi),
+            drop=Mock(return_value=self.open_mogi),
+            lineup=Mock(return_value=self.joined_mogi),
+            vote=Mock(),
+        )
+        self.channel = SimpleNamespace(id=200, send=AsyncMock())
+        self.actor = SimpleNamespace(id=101, restricted=False)
+        self.interaction = self.make_interaction()
+        self.ctx = SimpleNamespace(
+            author=self.actor, guild_id=100, channel_id=200, channel=self.channel,
+            respond=AsyncMock(), defer=AsyncMock(), interaction=self.interaction,
+            followup=SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=700, edit=AsyncMock()))),
+        )
+        self.routes = {200: {'tier': 'tier-all', 'submission_channel_id': 200}}
+        commands = register_mogi(self.bot, self.queues, 100, self.routes,
+                                 lambda actor: actor.restricted, lambda _: False)
+        self.aliases = {command.name: command.callback for command in commands[1:]}
+
+    def make_interaction(self, *, guild_id=100, channel_id=200, user=None):
+        return SimpleNamespace(
+            guild_id=guild_id, channel_id=channel_id, user=self.actor if user is None else user,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()), delete_original_response=AsyncMock(),
+        )
+
+    def vote_view(self):
+        from v2.mogi_discord import VoteButtons
+
+        state = {'id': 11, 'channel_id': 200, 'vote_round': 4, 'vote_deadline': time.time()+60}
+        view = VoteButtons(self.queues, 100, state, lambda actor: actor.restricted)
+        self.addCleanup(view.stop)
+        return view
+
+    async def test_team_post_asks_the_host_to_share_the_room_code(self):
+        from v2.mogi_discord import _teams
+
+        text,_ = _teams({'state':'full','team_size':2,'teams':[[101,102]],'hosts':[101],
+                         'players':[{'user_id':101,'name':'Host'},{'user_id':102,'name':'Racer'}]},200)
+        self.assertIn('share the room code',text)
+        self.assertNotIn('friend code',text.lower())
+
+    async def test_four_clickable_format_options_send_private_votes_for_the_exact_room_and_round(self):
+        view = self.vote_view()
+        by_label = {button.label: button for button in view.children}
+        self.assertEqual(set(by_label), {'FFA', '2v2', '3v3', '4v4'})
+        self.assertEqual(len({button.custom_id for button in view.children}), 4)
+        for label, size in (('FFA', 1), ('2v2', 2), ('3v3', 3), ('4v4', 4)):
+            with self.subTest(format=label):
+                interaction = self.make_interaction()
+                await by_label[label].callback(interaction)
+                self.queues.vote.assert_called_with(200, self.actor.id, size, queue_id=11, vote_round=4)
+                interaction.response.defer.assert_awaited_once_with(ephemeral=True, invisible=False)
+                interaction.followup.send.assert_awaited_once_with(f'Vote recorded: {label}.', ephemeral=True)
+        self.assertEqual(self.queues.vote.call_count, 4)
+
+    async def test_vote_button_rejects_wrong_guild_wrong_channel_and_restricted_players(self):
+        button = self.vote_view().children[0]
+        for interaction in (
+            self.make_interaction(guild_id=999),
+            self.make_interaction(channel_id=201),
+            self.make_interaction(user=SimpleNamespace(id=101, restricted=True)),
+        ):
+            await button.callback(interaction)
+            interaction.response.send_message.assert_awaited_once()
+            self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
+            interaction.response.defer.assert_not_awaited()
+        self.queues.vote.assert_not_called()
+
+    async def start_view(self):
+        await self.aliases['start'](self.ctx)
+        args = self.ctx.followup.send.await_args
+        self.assertFalse(args.kwargs['ephemeral'])
+        self.assertNotIn('#11', args.args[0])
+        view = args.kwargs['view']
+        self.addCleanup(view.stop)
+        return view
+
+    async def test_start_panel_buttons_operate_on_the_started_queue(self):
+        view = await self.start_view()
+        buttons = {button.label.lower(): button for button in view.children}
+        self.assertEqual(set(buttons), {'can', 'can host', 'drop', 'lineup'})
+
+        with patch('v2.mogi_discord.discord.ApplicationContext', return_value=self.ctx):
+            await buttons['can'].callback(self.interaction)
+            self.queues.join.assert_called_once_with(200, 101, expected_queue_id=11)
+            join_notice = self.channel.send.await_args.args[0]
+            self.assertIn('Beltran900 has canned -- 1 player', join_notice)
+            self.assertNotIn('#11', join_notice)
+
+            await buttons['lineup'].callback(self.interaction)
+            self.queues.lineup.assert_called_once_with(200, expected_queue_id=11)
+            lineup_reply = self.ctx.followup.send.await_args
+            self.assertTrue(lineup_reply.kwargs['ephemeral'])
+            self.assertIn('900 MMR', lineup_reply.args[0])
+
+            await buttons['drop'].callback(self.interaction)
+            self.queues.drop.assert_called_once_with(200, 101, expected_queue_id=11)
+            self.assertIn('Dropped', self.channel.send.await_args.args[0])
+
+    async def test_can_host_button_records_host_intent_for_its_queue(self):
+        self.queues.start.return_value = {**self.open_mogi, 'id': 12}
+        self.queues.join.return_value = {**self.joined_mogi, 'id': 12, 'hosts': [101]}
+        view = await self.start_view()
+        button = next(b for b in view.children if b.label.lower()=='can host')
+        with patch('v2.mogi_discord.discord.ApplicationContext', return_value=self.ctx):
+            await button.callback(self.interaction)
+
+        self.queues.join.assert_called_once_with(200, 101, expected_queue_id=12, can_host=True)
+        self.channel.send.assert_awaited_once()
+
+    async def test_canhost_and_ch_share_the_host_join_behavior(self):
+        self.assertIs(self.aliases['canhost'], self.aliases['ch'])
+        await self.aliases['ch'](self.ctx)
+
+        self.queues.join.assert_called_once_with(200, 101, can_host=True)
+        self.channel.send.assert_awaited_once()
+
+    async def test_stale_join_button_is_private_and_never_broadcasts_an_entry(self):
+        view = await self.start_view()
+        button = next(b for b in view.children if b.label.lower()=='can')
+        self.queues.join.side_effect = LabError('This is not the current queue.')
+        with patch('v2.mogi_discord.discord.ApplicationContext', return_value=self.ctx):
+            await button.callback(self.interaction)
+
+        self.queues.join.assert_called_once_with(200, 101, expected_queue_id=11)
+        self.channel.send.assert_not_awaited()
+        error = self.ctx.followup.send.await_args
+        self.assertTrue(error.kwargs['ephemeral'])
+        self.assertIn('not the current queue', error.args[0])
