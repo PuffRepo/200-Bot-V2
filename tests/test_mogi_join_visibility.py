@@ -43,7 +43,7 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.queues.join.assert_called_once_with(200, 101)
         self.public.assert_awaited_once()
         message = self.public.await_args.args[0]
-        self.assertEqual(message, 'Beltran900 has canned -- 1 player\nYou can `/d` in 15 seconds.')
+        self.assertEqual(message, 'Beltran900 has joined the mogi -- 1 player\nYou can `/d` in 15 seconds.')
         self.original.assert_awaited_once()
         self.ctx.followup.send.assert_not_awaited()
         self.assertNotIn(self.ctx.author.display_name, message)

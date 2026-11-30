@@ -110,7 +110,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
             await buttons['can'].callback(self.interaction)
             self.queues.join.assert_called_once_with(200, 101, expected_queue_id=11)
             join_notice = self.channel.send.await_args.args[0]
-            self.assertIn('Beltran900 has canned -- 1 player', join_notice)
+            self.assertIn('Beltran900 has joined the mogi -- 1 player', join_notice)
             self.assertNotIn('#11', join_notice)
 
             await buttons['lineup'].callback(self.interaction)

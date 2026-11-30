@@ -262,14 +262,14 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             standby_note = ' if moved up from standby' if index>=ROOM_SIZE else ''
             return await announce(ctx,f'{player_name} can host{standby_note}.',
                                   'You’re marked as a host volunteer, but I could not post the announcement.')
-        host_note = ' to host' if can_host else ''
+        host_note = ' as a host volunteer' if can_host else ''
         if index < ROOM_SIZE:
             count = min(len(players), ROOM_SIZE)
             unit = 'player' if count==1 else 'players'
-            text = f"{player_name} has canned{host_note} -- {count} {unit}"
+            text = f"{player_name} has joined the mogi{host_note} -- {count} {unit}"
         else:
             standby = len(players)-ROOM_SIZE
-            text = f"{player_name} has canned{host_note} on standby -- {standby} waiting"
+            text = f"{player_name} has joined the standby list{host_note} -- {standby} waiting"
         drop_command = '/d' if name=='mogi' else f'/{name} drop'
         text += f"\nYou can `{drop_command}` in {DROP_DELAY_SECONDS} seconds."
         await announce(ctx, text, 'You’re queued, but I could not post the announcement.')
