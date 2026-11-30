@@ -49,11 +49,31 @@ def load_runtime(path,mode='production',require_enabled=True):
     for name,entry in config['tiers'].items():
         for key in ('submission_channel_id','results_channel_id'):entry[key]=snowflake(entry.get(key),f'tiers.{name}.{key}')
         submissions.append(entry['submission_channel_id'])
+        if entry.get('recruitment_role_id') is not None:
+            label=f'tiers.{name}.recruitment_role_id'
+            role=snowflake(entry['recruitment_role_id'],label)
+            if role==config['guild_id']:
+                raise LabError(f'{label} must be a dedicated role, not @everyone.')
+            entry['recruitment_role_id']=role
     if mode=='production' and len(submissions)!=len(set(submissions)):raise LabError('Production tier submission channels must be distinct.')
     if mode=='production':
         results=[v['results_channel_id'] for v in config['tiers'].values()]
         if len(results)!=len(set(results)) or set(results)&set(submissions):
             raise LabError('Production results channels must be distinct and separate from submission channels.')
+    queues={}
+    nonqueue_channels=set(config['channels'].values())|{entry['results_channel_id'] for entry in config['tiers'].values()}
+    for name,entry in config['tiers'].items():
+        if 'queue_channel_id' not in entry:
+            continue
+        channel=snowflake(entry['queue_channel_id'],f'tiers.{name}.queue_channel_id')
+        if channel in nonqueue_channels or any(channel==other['submission_channel_id'] for tier,other in config['tiers'].items() if tier!=name):
+            raise LabError('A mogi queue channel cannot overlap a results/workflow channel or another tier.')
+        entry['queue_channel_id']=channel
+    for name,entry in config['tiers'].items():
+        channel=entry.get('queue_channel_id',entry['submission_channel_id'])
+        if channel in queues and (mode=='production' or 'queue_channel_id' in entry or 'queue_channel_id' in config['tiers'][queues[channel]]):
+            raise LabError('Mogi queue channels must be distinct per tier.')
+        queues[channel]=name
     database=Path(config.get('database_path',''))
     if not str(database) or (mode=='production' and database.name=='lab-v2.sqlite3') or database.suffix not in ('.sqlite3','.sqlite'):
         raise LabError('Use a dedicated .sqlite3/.sqlite database, not lab-v2.sqlite3.')

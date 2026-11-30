@@ -40,3 +40,31 @@ class RuntimeConfigTest(unittest.TestCase):
         self.assertEqual(load_runtime(self.path,require_enabled=False)['mode'],'production')
         self.config['roles']['placement']=None;self.path.write_text(json.dumps(self.config))
         with self.assertRaises(LabError):load_runtime(self.path,require_enabled=False)
+
+    def test_optional_mogi_queue_ids_must_be_distinct_tier_channels(self):
+        entry=self.config['tiers']['tier-all']
+        for conflicting in ('100','201','202',True):
+            entry['queue_channel_id']=conflicting
+            with self.assertRaises(LabError):self.load()
+        entry['queue_channel_id']='300'
+        self.assertEqual(self.load()['tiers']['tier-all']['queue_channel_id'],300)
+        self.config['tiers']['tier-c']['queue_channel_id']='300'
+        with self.assertRaises(LabError):self.load()
+
+    def test_optional_mogi_recruitment_roles_do_not_inherit(self):
+        tiers=self.config['tiers']
+        self.assertIsNone(self.load()['tiers']['tier-all'].get('recruitment_role_id'))
+        tiers['tier-all']['recruitment_role_id']='400'
+        tiers['tier-c']['recruitment_role_id']=None
+        normalized=self.load()['tiers']
+        self.assertEqual(normalized['tier-all']['recruitment_role_id'],400)
+        self.assertIsNone(normalized['tier-c'].get('recruitment_role_id'))
+        self.assertIsNone(normalized['tier-b'].get('recruitment_role_id'))
+
+    def test_mogi_recruitment_role_rejects_everyone_and_invalid_ids(self):
+        entry=self.config['tiers']['tier-all']
+        for invalid in (self.config['guild_id'],int(self.config['guild_id']),0,'-1',False,4.5,'@here',''):
+            with self.subTest(role=invalid):
+                entry['recruitment_role_id']=invalid
+                with self.assertRaisesRegex(LabError,r'tiers\.tier-all\.recruitment_role_id'):
+                    self.load()

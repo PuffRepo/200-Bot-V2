@@ -38,6 +38,101 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             if exercise:await exercise(bots[0],runtime)
             return {c.name for c in bots[0].pending_application_commands}
 
+    async def test_mogi_commands_are_opt_in_and_keep_the_table_command(self):
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0'}):
+            disabled=await self.construct('production')
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+            enabled=await self.construct('production')
+        self.assertNotIn('mogi',disabled)
+        self.assertIn('table',disabled)
+        self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','d','dropall','da','list','l','s','lu',
+            'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','esn','p','next','notify','remove','r'})
+        mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
+        self.assertEqual({c.name for c in mogi.subcommands},
+                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups','esn','room','finish','recruit'})
+
+    async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
+        async def exercise(bot,runtime):
+            commands={c.name:c for c in bot.pending_application_commands}
+            group=commands['mogi']
+            handlers={c.name:c for c in group.subcommands}
+            for alias, handler in [('d','drop'),('l','lineup'),('s','lineup'),('ml','list'),
+                                   ('mllu','lineups'),('da','dropall'),('votes','votes'),('r','remove')]:
+                self.assertIs(commands[alias].callback,handlers[handler].callback)
+            actor=SimpleNamespace(id=101,roles=[],guild_permissions=SimpleNamespace(manage_guild=False))
+            guild=SimpleNamespace(get_channel=lambda cid:SimpleNamespace(
+                permissions_for=lambda _:SimpleNamespace(view_channel=cid==200)))
+            ctx=SimpleNamespace(author=actor,guild=guild,guild_id=runtime['guild_id'],channel_id=200,
+                respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
+            callback=handlers['join'].callback
+            join=dict(zip(callback.__code__.co_freevars,(x.cell_contents for x in callback.__closure__)))['join']
+            queues=dict(zip(join.__code__.co_freevars,(x.cell_contents for x in join.__closure__)))['queues']
+            with queues.store.connect() as db:
+                db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                               [(i,'Player '+str(i)) for i in range(101,114)])
+            queues.start(202,101)
+            queues.join(202,101)
+            queues.start(200,102)
+            for uid in range(102,114):
+                queues.join(200,uid)
+            queues.vote(200,102,3)
+            await commands['mllu'].callback(ctx)
+            msg=ctx.followup.send.call_args.args[0]
+            self.assertIn('Player 102',msg)
+            self.assertNotIn('<#202>',msg)
+            self.assertNotIn('Player 101',msg)
+            self.assertTrue(ctx.followup.send.call_args.kwargs['ephemeral'])
+            await commands['votes'].callback(ctx)
+            self.assertIn('3v3: 1',ctx.followup.send.call_args.args[0])
+            await commands['da'].callback(ctx)
+            self.assertEqual(queues.lineup(202)['players'],[])
+            self.assertEqual(len(queues.lineup(200)['players']),12)
+            actor.id=102
+            actor.roles=[SimpleNamespace(id=runtime['roles']['loungeless'])]
+            await commands['d'].callback(ctx)
+            self.assertIn('restricted',ctx.respond.call_args.args[0])
+            self.assertEqual(len(queues.lineup(200)['players']),12)
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all,tier-c'}):
+            await self.construct('production',exercise)
+
+    async def test_swapscore_routes_and_confirms_for_the_original_reporter_only(self):
+        async def exercise(bot,runtime):
+            command=next(c for c in bot.pending_application_commands if c.name=='swapscore')
+            seen=dict(zip(command.callback.__code__.co_freevars,(c.cell_contents for c in command.callback.__closure__)))
+            swaps,publisher=seen['score_swaps'],seen['publisher']
+            actor=SimpleNamespace(id=101,roles=[SimpleNamespace(id=runtime['roles']['reporter'])],
+                                  guild_permissions=SimpleNamespace(manage_guild=False))
+            tier=runtime['tiers']['tier-all']
+            ctx=SimpleNamespace(author=actor,guild_id=runtime['guild_id'],channel_id=tier['submission_channel_id'],
+                respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
+            preview={'tier':'tier-all','digest':'exact','changes':[dict(name='A',before=90,after=70),dict(name='B',before=70,after=90)]}
+            with patch.object(swaps,'preview',return_value=preview),patch.object(swaps,'apply') as apply, \
+                 patch.object(publisher,'destination',new=AsyncMock()),patch.object(publisher,'publish',new=AsyncMock()) as publish:
+                ctx.channel_id=runtime['tiers']['tier-c']['results_channel_id']
+                await command.callback(ctx,'A','B',42,'Names reversed')
+                self.assertIn('configured tier',ctx.followup.send.call_args.args[0])
+                ctx.channel_id=tier['results_channel_id']
+                await command.callback(ctx,'A','B',42,'Names reversed')
+                view=ctx.followup.send.call_args.kwargs['view']
+                self.assertIn('90 → 70',ctx.followup.send.call_args.args[0])
+                interaction=SimpleNamespace(guild_id=ctx.guild_id,channel_id=ctx.channel_id,
+                    user=SimpleNamespace(id=202,roles=actor.roles,guild_permissions=actor.guild_permissions),
+                    response=SimpleNamespace(send_message=AsyncMock(),defer=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),edit_original_response=AsyncMock())
+                self.assertFalse(await view.interaction_check(interaction))
+                interaction.user=actor
+                actor.roles=[]
+                self.assertFalse(await view.interaction_check(interaction))
+                actor.roles=[SimpleNamespace(id=runtime['roles']['reporter'])]
+                self.assertTrue(await view.interaction_check(interaction))
+                apply.assert_not_called()
+                await view.children[0].callback(interaction)
+                await view.children[0].callback(interaction)
+                apply.assert_called_once_with(42,101,'A','B','Names reversed','exact',allow_other=False,tier='tier-all')
+                publish.assert_awaited_once_with(42)
+                self.assertIn('MMR unchanged',interaction.edit_original_response.call_args.kwargs['content'])
+        await self.construct('production',exercise)
+
     async def test_registered_member_flag_request_and_staff_queue_approval(self):
         from v2.countries import player_countries
         async def exercise(bot,runtime):
@@ -285,10 +380,10 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
         await self.construct('production',exercise)
     async def test_lab_commands_construct_without_connection(self):
         commands=await self.construct('lab')
-        self.assertTrue({'v2table','v2verify','v2unstrike','v2mmrdeduct','v2fixroles'}<=commands)
+        self.assertTrue({'v2table','v2swapscore','v2verify','v2unstrike','v2mmrdeduct','v2fixroles'}<=commands)
     async def test_production_command_names_construct_without_connection(self):
         commands=await self.construct('production')
-        self.assertTrue({'table','verify','unstrike','mmr_penalty','reduce_loss','stats','flag','set_country','fix_roles','strikes','mmr'}<=commands)
+        self.assertTrue({'table','swapscore','verify','unstrike','mmr_penalty','reduce_loss','stats','flag','set_country','fix_roles','strikes','mmr'}<=commands)
         self.assertFalse(any(name.startswith('v2') for name in commands))
     async def test_real_member_options_and_new_ui_components(self):
         import discord

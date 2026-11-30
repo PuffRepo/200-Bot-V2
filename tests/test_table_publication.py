@@ -1,4 +1,5 @@
 """Publication transport doubles; real Discord delivery is a separate lab check."""
+from copy import deepcopy
 import importlib.util
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ class Embed:
     def add_field(self,**kwargs):self.fields.append(kwargs)
     def set_footer(self,**kwargs):self.footer=SimpleNamespace(**kwargs)
     def set_image(self,**kwargs):self.image=kwargs
+    def copy(self):return deepcopy(self)
 class HTTPError(Exception):
     def __init__(self,status):self.status=status
 class TextChannel:
@@ -80,6 +82,70 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(module.render_results.call_args.args[4][0]['country_code'],'JP')
         await self.publisher.publish(self.table)
         self.assertEqual(self.channel.send.await_count,2)
+
+    async def start_refresh(self):
+        self.apply();self.channel.send.side_effect=[SimpleNamespace(id=1),SimpleNamespace(id=2)]
+        await self.publisher.publish(self.table)
+        result_embed=self.channel.send.call_args_list[0].kwargs['embed']
+        self.result_post=SimpleNamespace(id=1,author=SimpleNamespace(id=999),channel=self.channel,
+                                        embeds=[result_embed],edit=AsyncMock())
+        self.channel.fetch_message=AsyncMock(return_value=self.result_post)
+        self.corrected='LAB01 83 LAB02 81 '+' '.join(f'LAB{i:02d} 82' for i in range(3,13))
+        with self.store.connect() as db:
+            db.execute('UPDATE tables SET scores=? WHERE id=?',(self.corrected,self.table))
+            db.execute("UPDATE table_publications SET results_state='refresh',results_started='score-swap-rev-1' WHERE table_id=?",(self.table,))
+
+    async def test_refresh_edits_existing_results_once_and_preserves_mmr_post(self):
+        await self.start_refresh()
+        self.assertEqual(self.publisher.pending(),[self.table])
+        await self.publisher.publish(self.table);await self.publisher.publish(self.table)
+        self.channel.fetch_message.assert_awaited_once_with(1)
+        self.result_post.edit.assert_awaited_once()
+        kwargs=self.result_post.edit.call_args.kwargs
+        self.assertEqual(kwargs['file'].filename,'results.png')
+        self.assertEqual(kwargs['attachments'],[])
+        self.assertEqual(kwargs['embed'].image['url'],'attachment://results.png')
+        self.assertEqual(kwargs['embed'].footer.text,self.result_post.embeds[0].footer.text)
+        self.assertEqual(module.render_results.call_args.args[3],self.corrected)
+        self.assertEqual(module.render_table.call_count,1)
+        self.assertEqual(self.channel.send.await_count,2)
+        self.assertEqual(self.application_count(),1)
+        with self.store.connect() as db:
+            row=db.execute("SELECT results_id,mmr_id,results_state,results_started FROM table_publications").fetchone()
+        self.assertEqual(tuple(row),(1,2,'sent','score-swap-rev-1'))
+        self.assertEqual(self.publisher.pending(),[])
+
+    async def test_failed_refresh_is_rediscovered_after_restart(self):
+        await self.start_refresh()
+        self.result_post.edit.side_effect=[HTTPError(403),None]
+        with self.assertRaises(HTTPError):await self.publisher.publish(self.table)
+        self.publisher=module.TablePublisher(self.store,self.bot,111,{'tier-all':333})
+        self.assertEqual(self.publisher.pending(),[self.table])
+        await self.publisher.publish(self.table)
+        self.assertEqual(self.result_post.edit.await_count,2)
+        self.assertEqual(self.channel.send.await_count,2)
+        self.assertEqual(self.publisher.pending(),[])
+        self.assertEqual(self.application_count(),1)
+
+    async def test_refresh_rejects_mismatched_message_owner_or_marker(self):
+        await self.start_refresh()
+        for target, attr, bad in [(self.result_post,'id',2),(self.result_post.author,'id',123),
+                                  (self.result_post.embeds[0].footer,'text','Another table')]:
+            with self.subTest(attr=attr,bad=bad),patch.object(target,attr,bad):
+                with self.assertRaisesRegex(LabError,'not the recorded bot results post'):
+                    await self.publisher.publish(self.table)
+        self.result_post.edit.assert_not_awaited()
+        self.assertEqual(self.publisher.pending(),[self.table])
+
+    async def test_refresh_does_not_commit_a_superseding_revision(self):
+        await self.start_refresh()
+        async def race(**_):
+            with self.store.connect() as db:
+                db.execute("UPDATE table_publications SET results_started='score-swap-rev-2' WHERE table_id=?",(self.table,))
+        self.result_post.edit.side_effect=race
+        with self.assertRaisesRegex(LabError,'changed while'):
+            await self.publisher.publish(self.table)
+        self.assertEqual(self.publisher.pending(),[self.table])
 
     async def test_partial_failure_retries_only_missing_embed(self):
         self.apply();self.channel.send.side_effect=[SimpleNamespace(id=1),HTTPError(403),SimpleNamespace(id=2)]

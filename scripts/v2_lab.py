@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from v2.table_publication import TablePublisher
 from v2.moderation import Moderation
 from v2.loss_reductions import LossReductions
+from v2.score_swaps import ScoreSwaps
 from v2.flag_requests import FlagRequests,country_choices,country_label
 from v2.statistics import snapshot as statistics_snapshot, player_statistics
 from v2.member_sync import MemberSync
@@ -92,6 +93,7 @@ async def serve_lab(token: str, runtime=None) -> int:
     members=MemberSync(store,ratings,moderation,bot,runtime) if runtime else None
     reductions=LossReductions(store)
     flag_requests=FlagRequests(store)
+    score_swaps=ScoreSwaps(store)
     def command_name(name):
         if not production:return name
         return {'v2country':'set_country','v2reduceloss':'reduce_loss','v2strikes':'strike_summary','v2mystrikes':'strikes','v2mmrdeduct':'mmr_penalty','v2setname':'set_player_name','v2fixroles':'fix_roles'}.get(name,name.removeprefix('v2'))
@@ -496,6 +498,66 @@ async def serve_lab(token: str, runtime=None) -> int:
             store.cancel_table(table_id,ctx.author.id,'Preview delivery failed')
             raise
 
+    @bot.slash_command(name=command_name('v2swapscore'), description='Swap two teammates’ points on a published table', guild_ids=[LAB_GUILD_ID])
+    async def v2swapscore(ctx: discord.ApplicationContext,
+                          player1: discord.Option(str, 'First exact name on the result', max_length=32),
+                          player2: discord.Option(str, 'Second exact name on the result', max_length=32),
+                          mogi_id: discord.Option(int, 'V2 table ID', min_value=1),
+                          reason: discord.Option(str, 'Reason for the correction', min_length=1, max_length=200)):
+        if not reporter(ctx):
+            return await ctx.respond('Reporter/staff permission required in a configured channel.',ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        def require_channel(tier,is_staff):
+            if production:
+                route=runtime['tiers'][tier]
+                if ctx.channel_id not in (route['submission_channel_id'],route['results_channel_id']) and not (
+                    is_staff and ctx.channel_id==DEBUG_CHANNEL_ID
+                ):
+                    raise LabError('Use the table’s configured tier submission or results channel.')
+
+        async def swap_preview(allow_other):
+            result=await asyncio.to_thread(score_swaps.preview,mogi_id,ctx.author.id,player1,player2,reason,allow_other=allow_other)
+            require_channel(result['tier'],allow_other)
+            lines='\n'.join(f"{discord.utils.escape_markdown(change['name'])}: {change['before']} → {change['after']}"
+                            for change in result['changes'])
+            result['content']=f"**Swap teammate scores on table #{mogi_id}?**\n{lines}\nTeam totals and MMR will stay unchanged."
+            return result
+
+        try:
+            preview=await swap_preview(staff(ctx))
+            await publisher.destination(preview['tier'])
+        except LabError as error:
+            return await reply_error(ctx,error)
+
+        def authorized(interaction):
+            return interaction.channel_id==ctx.channel_id and ui_reporter(interaction)
+
+        async def refresh():
+            return await swap_preview(staff(ctx))
+
+        async def approve(interaction,reviewed):
+            actor=SimpleNamespace(guild_id=interaction.guild_id,channel_id=interaction.channel_id,author=interaction.user)
+            if not authorized(interaction) or interaction.user.id!=ctx.author.id:
+                raise LabError('Only the authorized Reporter or staff member who opened this preview can confirm.')
+            allow_other=staff(actor)
+            require_channel(reviewed['tier'],allow_other)
+            await asyncio.to_thread(score_swaps.apply,mogi_id,interaction.user.id,player1,player2,reason,
+                                    reviewed['digest'],allow_other=allow_other,tier=reviewed['tier'])
+            try:
+                await publisher.publish(mogi_id)
+                delivery=' The results post was updated.'
+            except Exception as error:
+                print(f'Score swap on table #{mogi_id}: result refresh pending ({type(error).__name__}).',flush=True)
+                delivery=f' Results post refresh pending; staff can run /{command_name("v2publishretry")} for table #{mogi_id}.'
+            return f'Table #{mogi_id}: scores swapped. MMR unchanged.'+delivery
+
+        async def reject(interaction):
+            return 'Score swap canceled. No changes made.'
+
+        view=ReviewButtons(ctx.author.id,authorized,preview,refresh,approve,reject,
+                           approve_label='Confirm swap',reject_label='Cancel')
+        await send_panel(ctx,(preview,view))
+
     @bot.slash_command(name=command_name("v2publishretry"), description="Retry applied table result delivery only", guild_ids=[LAB_GUILD_ID])
     async def v2publishretry(ctx: discord.ApplicationContext, table_id: int):
         if not staff(ctx):return await ctx.respond('Lab staff only in #bot-debug.',ephemeral=True)
@@ -872,6 +934,62 @@ async def serve_lab(token: str, runtime=None) -> int:
             "Other registered lab players start unplaced in this new season; old ratings and strikes are preserved. "
             "Use /v2ratings to inspect.",ephemeral=True)
 
+    mogi_commands=[]
+    mogi_routes={}
+    if os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED')=='1':
+        from v2.mogi_queue import MogiQueues
+        from v2.mogi_discord import register_mogi, publish_mogi_update
+        queues=MogiQueues(store)
+        if production:
+            selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
+            names={name.strip() for name in selected.split(',')}
+            if not names<=set(runtime['tiers']):
+                print('MOGI QUEUE: invalid tier selection; queues disabled.',flush=True)
+                names=set()
+            for name in sorted(names):
+                entry=runtime['tiers'][name]
+                cid=entry.get('queue_channel_id',entry['submission_channel_id'])
+                if cid in runtime['channels'].values():
+                    print(f'MOGI QUEUE: skipping {name}; queue overlaps a workflow channel.',flush=True)
+                    continue
+                mogi_routes[cid]={'tier':name,'submission_channel_id':entry['submission_channel_id'],
+                                  'recruitment_role_id':entry.get('recruitment_role_id')}
+        else:
+            lab_tier=runtime['tiers'].get('tier-all',{}) if runtime else {}
+            mogi_routes[DEBUG_CHANNEL_ID]={'tier':'tier-all','submission_channel_id':DEBUG_CHANNEL_ID,
+                                           'recruitment_role_id':lab_tier.get('recruitment_role_id')}
+        if mogi_routes:
+            def manage_mogi(ctx):
+                return reporter(SimpleNamespace(guild_id=ctx.guild_id,channel_id=DEBUG_CHANNEL_ID,author=ctx.author))
+            mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,restricted,manage_mogi,
+                                         name=command_name('v2mogi'))
+
+    async def mogi_maintenance():
+        retries={}
+        async def deliver(kind,state):
+            revision={'full':state['vote_round'],'teams':state['team_revision']}.get(kind)
+            key=(kind,state['id'],revision)
+            if retries.get(key,0)>asyncio.get_running_loop().time():
+                return
+            try:
+                message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
+                                                          restricted=restricted,table_command=command_name('v2table')),timeout=10)
+                if message_id is not None:
+                    await asyncio.to_thread(queues.mark_delivered,state,kind)
+                retries.pop(key,None)
+            except Exception as error:
+                retries[key]=asyncio.get_running_loop().time()+30
+                print(f"MOGI QUEUE: {kind} post for #{state['id']} pending ({type(error).__name__}).",flush=True)
+        while True:
+            try:
+                notices=await asyncio.to_thread(queues.finalize_due,tuple(mogi_routes))
+                await asyncio.gather(*(deliver(kind,state) for kind,state in notices))
+                now=asyncio.get_running_loop().time()
+                retries={key:when for key,when in retries.items() if when>now}
+            except Exception as error:
+                print(f'MOGI QUEUE: maintenance pending ({type(error).__name__}).',flush=True)
+            await asyncio.sleep(3)
+
     connection = asyncio.create_task(bot.start(token, reconnect=False))
     ready = asyncio.create_task(bot.wait_until_ready())
     try:
@@ -913,14 +1031,25 @@ async def serve_lab(token: str, runtime=None) -> int:
                 if not permission.view_channel or not permission.send_messages:raise LabError('Bot cannot view/post in a configured workflow channel.')
             for tier in runtime['tiers']:await publisher.destination(tier)
             await members.reconcile()
+        for cid in tuple(mogi_routes):
+            try:
+                destination=bot.get_channel(cid) or await bot.fetch_channel(cid)
+                if not isinstance(destination,discord.TextChannel) or destination.guild.id!=LAB_GUILD_ID:
+                    raise LabError('Queue route must be a text channel in the target guild.')
+                perms=destination.permissions_for(destination.guild.me)
+                if not (perms.view_channel and perms.send_messages):
+                    raise LabError('Bot cannot view or send messages in the queue channel.')
+            except (discord.HTTPException,LabError) as error:
+                print(f'MOGI QUEUE: channel {cid} unavailable ({type(error).__name__}); route disabled.',flush=True)
+                del mogi_routes[cid]
         try:
             await bot.sync_commands(
                 commands=[v2country, v2status, v2verify, v2name, v2flag, v2pending, v2review, v2strike,
-                          v2table, v2mmrdeduct, v2reduceloss, v2stats, v2tables, v2tableview,
+                          v2table, v2swapscore, v2mmrdeduct, v2reduceloss, v2stats, v2tables, v2tableview,
                           v2mmrpreview, v2strikes, *([] if production else [v2seasonstart]), v2ratings,
                           v2ratingpreview, *([] if production else [v2fixturecase]),
                           v2tableflag, v2flagresolve, v2reversalrequest, v2reversalpreview,
-                          v2corrections, correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname],
+                          v2corrections, *(mogi_commands if mogi_routes else []), correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname],
                 method="individual",
                 guild_ids=[LAB_GUILD_ID],
                 delete_existing=True,
@@ -944,8 +1073,12 @@ async def serve_lab(token: str, runtime=None) -> int:
                     try:await members.refresh_restrictions()
                     except Exception as error:print(f'Member synchronization pending ({type(error).__name__}).')
         maintenance_task=asyncio.create_task(maintenance())
+        mogi_task=asyncio.create_task(mogi_maintenance()) if mogi_routes else None
         try:await connection
         finally:
+            if mogi_task:
+                mogi_task.cancel()
+                with suppress(asyncio.CancelledError):await mogi_task
             maintenance_task.cancel()
             with suppress(asyncio.CancelledError):await maintenance_task
         return 0

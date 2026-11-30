@@ -383,7 +383,16 @@ class LabStore:
                     raise LabError(f"Player {name!r} is not verified in the lab.")
                 identities.append(row[0])
             fingerprint=canonical(list(zip(identities,[score for _,score in players])))
-            for row in db.execute("SELECT id,format_size,scores,participant_ids FROM tables WHERE season=? AND status IN ('pending','validated','applied')",(season,)):
+            # A score amendment must not make the original submission eligible for reapplication.
+            duplicate_query = "SELECT id,format_size,scores,participant_ids FROM tables WHERE season=? AND status IN ('pending','validated','applied')"
+            params = (season,)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='table_score_swaps'").fetchone():
+                duplicate_query += """ UNION ALL
+                    SELECT t.id,t.format_size,s.old_scores,t.participant_ids
+                    FROM table_score_swaps s JOIN tables t ON t.id=s.table_id
+                    WHERE t.season=? AND t.status='applied'"""
+                params += (season,)
+            for row in db.execute(duplicate_query,params):
                 if row['format_size']!=format_size: continue
                 prior = parse_scores(row['scores'],row['format_size'])
                 prior_ids=json.loads(row['participant_ids']) if row['participant_ids'] else []

@@ -1,0 +1,345 @@
+"""Queue lifecycle against an isolated copy of the real V2 schema."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from v2.lab_ratings import LabRatings
+from v2.lab_store import LabError, LabStore
+from v2.mogi_queue import MogiQueues
+
+
+class MogiQueueTest(unittest.TestCase):
+    def setUp(self):
+        directory=TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store=LabStore(Path(directory.name)/'test.sqlite3')
+        LabRatings(self.store)
+        with self.store.connect() as db:
+            db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                           [(i,'Player '+str(i)) for i in range(1,19)])
+        self.now=100000
+        self.queues=self.make_queue()
+
+    def make_queue(self):
+        return MogiQueues(self.store,clock=lambda:self.now,shuffle=lambda roster:roster.reverse())
+
+    def fill(self, default=2, count=12):
+        started=self.queues.start(10,1,default)
+        self.assertEqual(started['players'],[])
+        for user in range(1,count+1):
+            self.queues.join(10,user)
+        return self.queues.lineup(10)
+
+    def draw_teams(self, count=12):
+        self.fill(count=count)
+        self.now += 60
+        self.queues.finalize_due([10])
+        return self.queues.teams(10)
+
+    def test_fifo_capacity_and_live_mmr_exact_identity(self):
+        self.fill(count=15)
+        with self.store.connect() as db:
+            season=db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
+            db.execute('INSERT INTO season_ratings VALUES (?,?,?,0)',(season,2,8791))
+            db.execute("UPDATE players SET name='猫 kart' WHERE user_id=2")
+        self.queues=self.make_queue()  # simulated restart
+        lineup=self.queues.lineup(10)
+        self.assertEqual([p['user_id'] for p in lineup['players']],list(range(1,16)))
+        self.assertEqual(lineup['players'][1],dict(user_id=2,name='猫 kart',mmr=8791))
+        self.assertIsNone(lineup['players'][0]['mmr'])
+        with self.assertRaisesRegex(LabError,'standby slots'):self.queues.join(10,16)
+        with self.assertRaisesRegex(LabError,'Verify'):self.queues.join(10,999)
+
+    def test_only_one_active_queue_per_user_under_concurrent_joins(self):
+        self.queues.start(10,1)
+        self.queues.start(11,2)
+        def join(channel):
+            try:return self.queues.join(channel,3)['id']
+            except LabError:return None
+        with ThreadPoolExecutor(2) as pool:
+            results=list(pool.map(join,(10,11)))
+        self.assertEqual(sum(r is not None for r in results),1)
+        with self.assertRaisesRegex(LabError,'active mogi'):self.queues.start(10,2)
+
+    def test_dropall_leaves_the_callers_own_seat_across_enabled_tiers(self):
+        self.fill(count=2)
+        self.queues.start(11,1)
+        with self.assertRaisesRegex(LabError,'not in an active queue'):
+            self.queues.drop_all([11],1)
+        self.assertEqual(self.queues.drop_all([10,11],1)['channel_id'],10)
+        self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
+        self.assertEqual(self.queues.lineup(11)['players'],[])
+        with self.assertRaisesRegex(LabError,'not in an active queue'):
+            self.queues.drop_all([10,11],1)
+
+    def test_dropall_cannot_drop_a_finalized_starter_but_standby_can_leave(self):
+        self.fill(count=13)
+        self.now+=60
+        self.queues.finalize_due([10])
+        before=self.queues.teams(10)['teams']
+        with self.assertRaisesRegex(LabError,'arrange a substitute'):
+            self.queues.drop_all([10],1)
+        self.assertEqual(len(self.queues.drop_all([10],13)['players']),12)
+        self.assertEqual(self.queues.teams(10)['teams'],before)
+
+    def test_full_notice_vote_deadline_change_vote_and_restart(self):
+        state=self.fill(default=4,count=13)
+        self.assertEqual(self.queues.finalize_due([10])[0][0],'full')
+        self.queues.mark_delivered(state,'full')
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        with self.assertRaisesRegex(LabError,'first 12'):self.queues.vote(10,13,3)
+        self.queues.vote(10,1,2)
+        self.queues.vote(10,1,4)
+        self.queues.vote(10,2,3)
+        self.now+=60
+        with self.assertRaisesRegex(LabError,'no longer'):self.queues.vote(10,2,4)
+        self.queues=self.make_queue()
+        [(kind,result)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'teams')
+        self.assertEqual(result['team_size'],4)
+        self.assertEqual(result['teams'],[[12,11,10,9],[8,7,6,5],[4,3,2,1]])
+        self.assertEqual(self.queues.finalize_due([10])[0][1]['teams'],result['teams'])
+        self.queues.mark_delivered(result,'teams')
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        with self.store.connect() as db:
+            for table in ('tables','rating_events','season_ratings'):
+                self.assertEqual(db.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+
+    def test_standby_promotion_invalidates_old_buttons_and_keeps_saved_teams(self):
+        full=self.fill(count=15)
+        self.queues.vote(10,1,1)
+        promoted=self.queues.drop(10,1)
+        self.assertEqual(promoted['promoted'],13)
+        self.assertEqual(sum(promoted['vote_counts'].values()),0)
+        with self.assertRaisesRegex(LabError,'no longer'):
+            self.queues.vote(10,2,2,queue_id=full['id'],vote_round=full['vote_round'])
+        self.queues.vote(10,13,3)
+        self.now+=60
+        self.queues.finalize_due([10])
+        before=self.queues.teams(10)
+        after=self.queues.remove(10,2)
+        self.assertEqual(after['promoted'],14)
+        self.assertEqual(after['teams'],[[14 if uid==2 else uid for uid in team] for team in before['teams']])
+        self.assertEqual(self.queues.finalize_due([10])[0][0],'teams')
+
+    def test_starter_departure_without_sub_reopens_and_rebuilds_vote(self):
+        self.fill()
+        dropped=self.queues.drop(10,1)
+        self.assertTrue(dropped['reopened'])
+        self.assertEqual(dropped['state'],'open')
+        self.assertIsNone(dropped['teams'])
+        again=self.queues.join(10,14)
+        self.assertTrue(again['full_now'])
+        self.assertGreater(again['vote_round'],1)
+
+    def test_finalized_room_cannot_be_rerolled_by_starter_drop_or_remove_without_sub(self):
+        self.fill()
+        self.now+=60
+        self.queues.finalize_due([10])
+        before=self.queues.teams(10)['teams']
+        with self.assertRaisesRegex(LabError,'arrange a substitute'):self.queues.drop(10,1)
+        with self.assertRaisesRegex(LabError,'No standby'):self.queues.remove(10,1)
+        self.assertEqual(self.queues.teams(10)['teams'],before)
+
+    def test_waiting_expiry_and_checkin_and_full_room_end_permissions(self):
+        self.fill(count=2)
+        self.now+=25*60
+        [(kind,warning)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'warning')
+        self.queues.mark_delivered(warning,kind)
+        self.now+=4*60
+        self.queues.touch(10,2)
+        self.now+=60
+        self.queues.finalize_due([10])
+        self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
+        self.now+=24*60
+        [(kind,warning)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'warning')
+        self.queues.mark_delivered(warning,kind)
+        self.now+=5*60
+        self.queues.finalize_due([10])
+        self.assertEqual(self.queues.active([10]),[])
+        self.fill()
+        with self.assertRaisesRegex(LabError,'40 minutes'):self.queues.end(10,1)
+        self.now+=40*60
+        with self.assertRaisesRegex(LabError,'40 minutes'):self.queues.end(10,18)
+        self.assertEqual(self.queues.end(10,1)['state'],'closed')
+        self.assertEqual(len(self.queues.lineup(10)['players']),12)
+        self.queues.start(11,1)
+        self.queues.join(11,1)
+
+    def test_closed_and_stale_seasons_do_not_leak_into_new_queues(self):
+        self.fill(count=2)
+        self.store.start_lab_season('LAB-S2',900)
+        self.assertEqual(self.queues.active([10]),[])
+        with self.assertRaisesRegex(LabError,'No active'):self.queues.lineup(10)
+        self.queues.start(10,1)
+        self.assertEqual(len(self.queues.join(10,1)['players']),1)
+
+    def test_esn_preserves_draw_and_bars_racers_until_explicitly_finished(self):
+        old=self.draw_teams(count=15)
+        with self.assertRaises(LabError):
+            self.queues.esn(10,1,old['id'])
+        with self.assertRaises(LabError):
+            self.queues.esn(10,16,old['id']+1)
+        self.assertEqual(self.queues.lineup(10)['id'],old['id'])
+        new=self.queues.esn(10,13,old['id'])
+        self.assertEqual(new['previous_id'],old['id'])
+        self.assertEqual(new['players'],[])
+        self.assertNotEqual(new['id'],old['id'])
+        self.queues=self.make_queue()
+        playing=self.queues.room(10,old['id'])
+        self.assertEqual(playing['state'],'playing')
+        self.assertEqual(playing['players'],old['players'])
+        self.assertEqual(playing['teams'],old['teams'])
+        self.assertEqual(self.queues.lineup(10)['id'],new['id'])
+        self.queues.join(10,13)  # Old standbys are free to queue.
+        self.queues.start(11,18)
+        for channel in (10,11):
+            with self.assertRaises(LabError):
+                self.queues.join(channel,1)
+        with self.assertRaises(LabError):
+            self.queues.drop_all([10,11],1)
+        with self.assertRaises(LabError):
+            self.queues.room(11,old['id'])
+        with self.assertRaises(LabError):
+            self.queues.finish(11,old['id'],16)
+        self.queues.finish(10,old['id'],16)
+        self.assertEqual(self.queues.room(10,old['id'])['state'],'closed')
+        self.assertEqual(self.queues.room(10,old['id'])['teams'],old['teams'])
+        self.assertEqual(self.queues.lineup(10)['id'],new['id'])
+        self.assertEqual([row['user_id'] for row in self.queues.join(10,1)['players']],[13,1])
+
+    def test_esn_only_rotates_one_finalized_room_under_concurrent_commands(self):
+        old=self.fill()
+        with self.assertRaises(LabError):
+            self.queues.esn(10,16,old['id'])
+        self.now+=60
+        self.queues.finalize_due([10])
+
+        def handoff(user_id):
+            try:
+                return self.queues.esn(10,user_id,old['id'])['id']
+            except LabError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            results=list(pool.map(handoff,(16,17)))
+        [new_id]=[value for value in results if value is not None]
+        self.assertEqual(self.queues.lineup(10)['id'],new_id)
+        self.assertEqual(self.queues.room(10,old['id'])['state'],'playing')
+        self.queues.end(10,16,privileged=True)
+        self.assertEqual(self.queues.room(10,old['id'])['state'],'playing')
+
+    def test_recruit_cooldown_survives_queue_recreation_and_bot_restart(self):
+        self.fill(count=2)
+        self.assertEqual(self.queues.recruit(10,'tier-all')['needed'],10)
+        self.queues.end(10,1,privileged=True)
+        self.queues=self.make_queue()
+        self.queues.start(10,1)
+        self.queues.start(11,1)
+        self.assertEqual(self.queues.recruit(11,'tier-c')['needed'],12)
+        self.now+=299
+        with self.assertRaises(LabError):
+            self.queues.recruit(10,'tier-all')
+        with self.assertRaises(LabError):
+            self.queues.recruit(11,'tier-all')  # A tier's cooldown follows it if its channel changes.
+        self.now+=1
+        self.assertEqual(self.queues.recruit(10,'tier-all')['needed'],12)
+        with self.assertRaises(LabError):
+            self.queues.recruit(10,'tier-all')
+        for uid in range(1,13):
+            self.queues.join(10,uid)
+        self.now+=300
+        with self.assertRaises(LabError):
+            self.queues.recruit(10,'tier-all')
+
+    def test_idle_warning_is_delivered_once_and_checkin_invalidates_old_notice(self):
+        self.fill(count=2)
+        self.now+=25*60-1
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.now+=1
+        [(kind,warning)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'warning')
+        self.assertCountEqual(self.queues.warning_targets(warning),[1,2])
+        self.queues=self.make_queue()
+        self.queues.touch(10,1)
+        self.assertEqual(self.queues.warning_targets(warning),[2])
+        self.queues.mark_delivered(warning,kind)
+        self.queues=self.make_queue()
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.now+=5*60
+        self.queues.finalize_due([10])
+        self.assertEqual([row['user_id'] for row in self.queues.lineup(10)['players']],[1])
+        self.now+=20*60
+        [(kind,new_warning)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'warning')
+        self.assertEqual(self.queues.warning_targets(new_warning),[1])
+
+    def test_warning_delivered_late_still_grants_five_minutes(self):
+        self.fill(count=1)
+        self.now+=29*60
+        [(kind,warning)]=self.queues.finalize_due([10])
+        self.queues.mark_delivered(warning,kind)
+        self.now+=5*60-1
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertEqual([row['user_id'] for row in self.queues.lineup(10)['players']],[1])
+        self.assertEqual([row['user_id'] for row in self.queues.join(10,2)['players']],[1,2])
+        self.now+=1
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertEqual([row['user_id'] for row in self.queues.lineup(10)['players']],[2])
+
+    def test_late_warning_allows_checkin_until_its_grace_expires(self):
+        self.fill(count=1)
+        self.now+=29*60
+        [(kind,warning)]=self.queues.finalize_due([10])
+        self.queues.mark_delivered(warning,kind)
+        self.now+=4*60
+        self.queues.touch(10,1)
+        self.now+=60
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertEqual([row['user_id'] for row in self.queues.lineup(10)['players']],[1])
+
+    def test_full_room_auto_closes_at_two_hours_and_releases_members(self):
+        room=self.draw_teams(count=15)
+        self.queues.mark_delivered(room,'teams')
+        self.now=room['full_at']+120*60-1
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertEqual(self.queues.lineup(10)['state'],'full')
+        self.now+=1
+        [(kind,notice)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'closed')
+        self.assertFalse(notice['was_playing'])
+        self.assertEqual(self.queues.active([10]),[])
+        self.assertEqual(self.queues.lineup(10)['teams'],room['teams'])
+        self.queues=self.make_queue()
+        self.assertEqual(self.queues.finalize_due([10])[0][1]['id'],room['id'])
+        self.queues.mark_delivered(notice,kind)
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.queues.start(10,1)
+        self.assertEqual(len(self.queues.join(10,1)['players']),1)
+
+    def test_parked_room_auto_close_does_not_close_the_new_queue(self):
+        parked=self.draw_teams()
+        self.queues.mark_delivered(parked,'teams')
+        self.now=parked['full_at']+119*60
+        new=self.queues.esn(10,16,parked['id'])
+        self.queues.join(10,16)
+        self.now+=60
+        [(kind,notice)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'closed')
+        self.assertTrue(notice['was_playing'])
+        self.assertEqual(notice['id'],parked['id'])
+        self.assertEqual(self.queues.room(10,parked['id'])['state'],'closed')
+        self.assertEqual(self.queues.lineup(10)['id'],new['id'])
+        self.assertEqual([row['user_id'] for row in self.queues.join(10,1)['players']],[16,1])
+
+    def test_stale_handoff_releases_racers_without_posting_to_a_disabled_route(self):
+        old=self.draw_teams()
+        self.queues.esn(10,18,old['id'])
+        self.now=old['full_at']+120*60
+        self.queues.start(11,18)
+        self.assertEqual(self.queues.finalize_due([11]),[])
+        self.assertEqual(self.queues.room(10,old['id'])['state'],'closed')
+        self.assertEqual(self.queues.join(11,1)['players'][0]['user_id'],1)

@@ -25,8 +25,8 @@ class PublishedResultsTest(unittest.TestCase):
                 INSERT INTO lab_settings VALUES('current_season','S9');
                 CREATE TABLE tables(id INTEGER,status TEXT,season TEXT);
                 INSERT INTO tables VALUES(1,'applied','S9');
-                CREATE TABLE table_publications(table_id INTEGER,channel_id INTEGER,results_id INTEGER,results_state TEXT);
-                INSERT INTO table_publications VALUES(1,123,456,'sent');''')
+                CREATE TABLE table_publications(table_id INTEGER,channel_id INTEGER,results_id INTEGER,results_state TEXT,results_started TEXT);
+                INSERT INTO table_publications VALUES(1,123,456,'sent',NULL);''')
         buffer=BytesIO();Image.new('RGB',(2,2),'green').save(buffer,format='PNG');self.png=buffer.getvalue()
         self.message={'id':'456','channel_id':'123','author':{'id':'1553807544013684807'},
             'attachments':[{'filename':'results.png','size':len(self.png),
@@ -68,6 +68,31 @@ class PublishedResultsTest(unittest.TestCase):
         self.update("UPDATE tables SET status='reversed'")
         with self.assertRaises(LookupError):self.images.get(1)
         self.assertEqual(len(self.calls),2)
+
+    def test_score_refresh_hides_old_image_and_invalidates_cached_message_attachment(self):
+        first=self.images.get(1)
+        self.update("UPDATE table_publications SET results_state='refresh',results_started='score-swap-rev-1'")
+        with self.assertRaises(LookupError):self.images.get(1)
+        self.assertEqual(len(self.calls),2)
+        buffer=BytesIO();Image.new('RGB',(2,2),'blue').save(buffer,format='PNG');self.png=buffer.getvalue()
+        self.message['attachments'][0].update(size=len(self.png),url='https://cdn.discordapp.com/attachments/123/790/results.png')
+        self.update("UPDATE table_publications SET results_state='sent'")
+        self.assertNotEqual(self.images.get(1),first)
+        self.assertEqual(len(self.calls),4)
+        self.assertEqual(self.images.get(1),self.png)
+        self.assertEqual(len(self.calls),4)
+
+    def test_score_refresh_during_download_rejects_a_stale_attachment(self):
+        original=self.images.fetch
+        def raced(url,headers,limit):
+            data=original(url,headers,limit)
+            if 'cdn.discordapp.com' in url:
+                self.update("UPDATE table_publications SET results_started='score-swap-rev-1'")
+            return data
+        self.images.fetch=raced
+        with self.assertRaisesRegex(LookupError,'Publication changed'):
+            self.images.get(1)
+        self.assertEqual(len(self.images.cache),0)
 
     def test_signed_url_is_resolved_again_after_cache_expiry(self):
         self.images.get(1)

@@ -91,21 +91,23 @@ class PublishedResults:
     def reference(self, table_id):
         with closing(sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
             # Check before every request, even a cache hit: reversed results stop serving immediately.
-            row = db.execute('''SELECT p.channel_id,p.results_id FROM table_publications p
+            row = db.execute('''SELECT p.channel_id,p.results_id,p.results_started FROM table_publications p
                 JOIN tables t ON t.id=p.table_id
                 WHERE t.id=? AND t.status='applied' AND t.season='S9'
                 AND (SELECT value FROM lab_settings WHERE key='current_season')='S9'
                 AND p.results_state='sent' AND p.results_id IS NOT NULL''', (table_id,)).fetchone()
         if not row:
             raise LookupError('Published applied S9 table not found')
-        if any(type(value) is not int or value < 1 for value in row):
+        if any(type(value) is not int or value < 1 for value in row[:2]):
             raise ResultImageError('publication_reference_invalid')
         return row
 
     def get(self, table_id):
-        channel_id, message_id = self.reference(table_id)
-        cache_key = (table_id, channel_id, message_id)
         with self.lock:
+            reference = self.reference(table_id)
+            channel_id, message_id, _ = reference
+            # A score swap replaces the attachment without changing its Discord message ID.
+            cache_key = (table_id, *reference)
             now = time.monotonic()
             cached = self.cache.get(cache_key)
             if cached and now - cached[0] < 300:
@@ -122,7 +124,7 @@ class PublishedResults:
             # Never forward Discord credentials to the CDN or to the website.
             data = validate_png(self.fetch(url, {'User-Agent': '200-Lounge-V2/1.0'}, MAX_IMAGE_BYTES))
             # A reversal or replacement can race the HTTP calls; recheck before publishing bytes.
-            if self.reference(table_id) != (channel_id, message_id):
+            if self.reference(table_id) != reference:
                 raise LookupError('Publication changed during image retrieval')
             self.cache[cache_key] = (time.monotonic(), data)
             self.cache.move_to_end(cache_key)
