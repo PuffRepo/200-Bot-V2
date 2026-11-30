@@ -46,10 +46,10 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('mogi',disabled)
         self.assertIn('table',disabled)
         self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','d','dropall','da','list','l','s','lu',
-            'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','notify','remove','r'})
+            'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','esn','p','next','notify','remove','r'})
         mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
         self.assertEqual({c.name for c in mogi.subcommands},
-                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups'})
+                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups','esn','room','finish','recruit'})
 
     async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
         async def exercise(bot,runtime):

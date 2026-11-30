@@ -952,9 +952,12 @@ async def serve_lab(token: str, runtime=None) -> int:
                 if cid in runtime['channels'].values():
                     print(f'MOGI QUEUE: skipping {name}; queue overlaps a workflow channel.',flush=True)
                     continue
-                mogi_routes[cid]={'tier':name,'submission_channel_id':entry['submission_channel_id']}
+                mogi_routes[cid]={'tier':name,'submission_channel_id':entry['submission_channel_id'],
+                                  'recruitment_role_id':entry.get('recruitment_role_id')}
         else:
-            mogi_routes[DEBUG_CHANNEL_ID]={'tier':'tier-all','submission_channel_id':DEBUG_CHANNEL_ID}
+            lab_tier=runtime['tiers'].get('tier-all',{}) if runtime else {}
+            mogi_routes[DEBUG_CHANNEL_ID]={'tier':'tier-all','submission_channel_id':DEBUG_CHANNEL_ID,
+                                           'recruitment_role_id':lab_tier.get('recruitment_role_id')}
         if mogi_routes:
             def manage_mogi(ctx):
                 return reporter(SimpleNamespace(guild_id=ctx.guild_id,channel_id=DEBUG_CHANNEL_ID,author=ctx.author))
@@ -964,7 +967,8 @@ async def serve_lab(token: str, runtime=None) -> int:
     async def mogi_maintenance():
         retries={}
         async def deliver(kind,state):
-            key=(kind,state['id'],state['vote_round'] if kind=='full' else state['team_revision'])
+            revision={'full':state['vote_round'],'teams':state['team_revision']}.get(kind)
+            key=(kind,state['id'],revision)
             if retries.get(key,0)>asyncio.get_running_loop().time():
                 return
             try:

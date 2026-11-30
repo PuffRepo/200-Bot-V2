@@ -11,17 +11,26 @@ The V2 mogi queue replaces the gathering, format vote and team draw. The host st
 
 During voting, a departing starter opens a new vote if there is a standby to promote, or reopens the queue to fill the spot. Once teams are drawn, starters should contact staff or a Reporter to be replaced. `/mogi remove` moves the first standby into the same team slot without rerolling. If no standby is waiting, leave the lineup intact until a substitute joins or a queue operator ends it. For a match already in progress, follow Lounge sub rules and report the actual result through `/table` in the configured submission channel.
 
-Waiting spots expire after about 30 minutes; use `/mogi touch` to renew while waiting. The roster, votes and saved team draw survive a restart. If buttons on an older vote stop responding, use `/mogi vote` before the deadline. A queue or vote only organizes the roster; Reporters still use the existing confirmation flow for `/table`.
+While a queue is open, the bot warns players after about 25 minutes without a check-in. Use `/mogi touch` to keep your spot. Players get five minutes after the warning is sent; delayed warnings delay removal too. Empty open queues can close after about 30 minutes of inactivity. Full or retained playing rooms close automatically two hours after the room last filled, so an abandoned queue cannot block the tier. Closure does not submit any results.
 
-The existing Lounge rules allow nonparticipants to run `/esn` manually after race 8 to start the next queue. This release does not implement `/esn`. Ask a queue operator to coordinate the handoff without losing the current room’s roster. The bot does not track the race number.
+The roster, votes and saved team draw survive a restart. If buttons on an older vote stop responding, use `/mogi vote` before the deadline. Reporters still use the existing confirmation flow for `/table`.
+
+## Open the next queue and recruit
+
+After race eight has actually ended, a Reporter or staff member who is not racing in that room can run `/esn mogi_id:<current ID> race_eight_complete:true` in the tier queue channel. Confirm the current mogi ID before running it. The bot does not track race numbers. In the lab, use `/v2mogi esn`.
+
+The next queue opens empty. The previous room keeps its starters, team draw and score template. Its starters cannot join another tier while they are still recorded as playing; its standbys are free to join the new queue and are not entered automatically. Use `/mogi room mogi_id:<previous ID>` to retrieve the old room. When it finishes, a Reporter or staff member should run `/mogi finish mogi_id:<previous ID>` to release its starters. The two-hour cutoff is a fallback for abandoned rooms, not an indication that a race ended. The Reporter submits actual results through `/table` as usual.
+
+Reporters and staff can use `/p`, `/next`, or `/mogi recruit` to show how many starters are needed and ping the configured recruitment role for that tier. These commands share a five-minute cooldown per tier, even if a queue closes and reopens. Recruitment is only available while a queue is open and still needs starters.
 
 ## Enable for a trial
 
 - First deploy the code with `LOUNGE_MOGI_QUEUE_ENABLED` unset. Existing table and moderation commands work independently of the queue feature.
 - If the existing tier submission channels are visible and writable for eligible players, reuse them. Otherwise, set `tiers.<tier>.queue_channel_id` in the private runtime JSON to the correct Discord text channel ID for each tier that needs a separate queue channel. Use a separate queue channel from the results channel, with the intended tier role visibility and posting restrictions. Keep existing submission and results IDs unchanged.
+- To enable recruitment, set `tiers.<tier>.recruitment_role_id` to the ID of a dedicated role for that tier. Set it independently for each tier that should receive pings. Leaving it unset or null disables recruitment pings for that tier; they never fall back to `@here` or `@everyone`. The role must exist in the server and be mentionable by the bot in that queue channel.
 - Check that the bot can view and send messages in every queue channel, eligible players can use slash commands there, and staff/Reporters can use queue moderation. Give the bot Attach Files so it can deliver long score templates. Test with ordinary members as well as staff; Discord administrators do not have the same channel view as an ordinary member.
 - In the intended Railway bot service, set `LOUNGE_MOGI_QUEUE_ENABLED=1` and apply the deployment. To test only Tier All, also set `LOUNGE_MOGI_QUEUE_TIERS=tier-all`; if that setting is unset, all configured tiers are enabled. Once startup completes, check that `/mogi` appears and that it is rejected in an unconfigured channel. In the lab, use `/v2mogi` in the debug channel with the flag enabled. Do not open queues in both MogiBot and V2 for the same tier; keep one roster per room.
-- In a controlled test, verify join/drop order, a full-run vote and draw, post-vote lineup and standby handling, and staff closure. Verify an unrelated user cannot moderate and an ineligible user cannot join. Confirm `/table` still opens the existing review with the queue feature on. Use a lab or an authorized test group for this exercise; do not submit a fabricated rated table in production.
+- In a controlled test, verify join/drop order, a full-run vote and draw, post-vote standby handling, and staff closure. Exercise the `/esn` handoff and check `/mogi room` and `/mogi finish` on the previous room. Verify an unrelated user cannot moderate and a still-playing starter cannot join. Test `/p` and `/next` with a test role; confirm only that role is mentioned and both respect the cooldown. Confirm `/table` still opens the existing review with the queue feature on. Use a lab or an authorized test group for this exercise; do not submit a fabricated rated table in production.
 
 If the queue needs to be taken offline, unset `LOUNGE_MOGI_QUEUE_ENABLED` (or set it to `0`) and redeploy. Tell players which tool to use for new mogis and record any ongoing lineup first; the rollback does not move it to MogiBot. Keep the existing persistent database and do not restore an old backup just to disable queues. `/table` remains available for real matches already played.
 
@@ -36,13 +45,11 @@ Use [255MP’s hosted MogiBot documentation](https://255mp.github.io/) for the o
 | Active queues and lineups | `/mogilist` or `/ml` summarizes queues; `/mogilistlineup` or `/mllu` shows each full roster. Both replies are private and include only accessible channels. |
 | Drop from all queues | `/dropall` or `/da` leaves your seat across enabled tiers. V2 permits one active seat, and neither drop command bypasses the active-room substitute requirement. |
 | End, remove, notify starters and view vote tally | Available under `/mogi` and as `/end`, `/remove` or `/r`, `/notify`, and `/votes`. Removal uses a member rather than a mutable lineup number. |
-| `/esn`, `/next`, `/p` | Missing. First implement next-queue handoff while the current room is still playing. Then add recruitment pings using the designated tier role and a cooldown. |
-| Idle warning, idle removal and full-room auto-end | Waiting seats expire after ~30 minutes; there is a manual check-in. The hosted default warned at 25 minutes, removed 5 minutes later, and auto-ended a full mogi after 120 minutes. The warning and full-room auto-end are missing. |
+| `/esn`, `/next`, `/p` | Available. A non-racing Reporter or staff member confirms race eight and starts the next queue without losing the previous roster. Recruitment pings use the dedicated tier role and a shared five-minute cooldown. |
+| Idle warning, idle removal and full-room auto-end | Warning at about 25 minutes of waiting, five minutes to check in after delivery, and automatic closure of full or retained rooms two hours after filling. |
 | Volunteer hosting (`/canhost`, `/ch`, `/host`), bagging (`/canbag`, `/cb`), and friend code storage | Missing; hosting and friend code sharing remain manual. These were optional settings on hosted MogiBot. |
 | Multiple queue membership, channel-level controls, sticky lists, role overrides and bulk reset | No direct parity. V2 enforces one active lineup per player and uses configured tier channels and existing Lounge roles. |
 | 5v5/6v6, separate RandomBot/FriendBot commands, disabled queue move/swap commands | Outside this release. The Lounge’s active S9 result formats are FFA, 2v2, 3v3 and 4v4. |
-
-For the `/esn` follow-up, retain the old roster and team draw for the Reporter, keep its starters out of the new queue while they are playing, and give a human a way to confirm race-eight eligibility. An end/start shortcut alone would lose the active-room protection.
 
 ## Correct two teammate scores after publication
 

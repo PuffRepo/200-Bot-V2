@@ -49,6 +49,12 @@ def load_runtime(path,mode='production',require_enabled=True):
     for name,entry in config['tiers'].items():
         for key in ('submission_channel_id','results_channel_id'):entry[key]=snowflake(entry.get(key),f'tiers.{name}.{key}')
         submissions.append(entry['submission_channel_id'])
+        if entry.get('recruitment_role_id') is not None:
+            label=f'tiers.{name}.recruitment_role_id'
+            role=snowflake(entry['recruitment_role_id'],label)
+            if role==config['guild_id']:
+                raise LabError(f'{label} must be a dedicated role, not @everyone.')
+            entry['recruitment_role_id']=role
     if mode=='production' and len(submissions)!=len(set(submissions)):raise LabError('Production tier submission channels must be distinct.')
     if mode=='production':
         results=[v['results_channel_id'] for v in config['tiers'].values()]
