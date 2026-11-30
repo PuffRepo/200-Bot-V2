@@ -1,25 +1,25 @@
 # 200 Lounge queue cutover
 
-The V2 mogi queue replaces the gathering, format vote and team draw. The host still opens the Switch Friend Room and shares their Friend Code. Reporters still submit results through the existing `/table` flow; queue actions never award MMR, apply penalties, or post results.
+The V2 mogi queue replaces the gathering, format vote and team draw. The host opens the Switch room and shares its room code in the queue channel. No friend code is required. Reporters still submit results through the existing `/table` flow; queue actions never award MMR, apply penalties, or post results.
 
 ## Queue a mogi
 
-1. In your tier's queue channel, run `/mogi start` to open an empty queue. Use `/mogi join` to take a spot, `/mogi lineup` to check the roster and current S9 MMR, and `/mogi drop` to leave. Players can join only one active queue or lineup at a time. The production shortcuts `/start`, `/can` or `/c`, `/list` or `/l`, and `/drop` or `/d` work in the same channels. Use `/da` from any enabled queue channel to leave your own active slot, including in another tier.
+1. In your tier's queue channel, use `/start` (or `/mogi start`) to open a queue. Use **Can** to take a spot or **Can Host** to volunteer to host when canning. **Can Host** also marks players who already canned, without moving their spot. The channel shows who canned and the new player count. **Lineup** replies privately and shows current S9 MMR or `Unplaced`. **Drop** is available after a 15-second wait. Players can hold only one active seat. The slash shortcuts `/can` or `/c`, `/canhost` or `/ch`, `/list` or `/l`, and `/drop` or `/d` still work. Use `/da` from any enabled queue channel to drop your seat, including in another tier, after the same wait.
 2. The first 12 players start the format vote; up to three later players are listed as standbys in order. Only the 12 starters vote, using the announcement buttons or `/mogi vote`. Use `/votes` to see the open tally or the winning format after it closes. The vote runs for 60 seconds and supports FFA, 2v2, 3v3 and 4v4. In a tie, the opening format wins if it is among the tied formats; otherwise the smallest tied team size wins. The optional `format_size` on `/mogi start` defaults to 2 (2v2), and decides the format when no votes are cast.
-3. The bot draws teams once and saves them. Use `/mogi teams` to recover the draw and the Reporter's score template. The host shares their Friend Code and opens the room with the Lounge settings: 200cc, No Teams, Normal Items, Hard COM, All Vehicles, 12 races.
+3. The bot draws teams once and saves them. Use `/mogi teams` to recover the draw and the Reporter's score template. The host opens the room with the following Lounge settings and posts the room code: 200cc, No Teams, Normal Items, Hard COM, All Vehicles, 12 races.
 4. Use `/mogi list` to inspect queues in channels you can view. Staff or a Reporter can use `/mogi remove` to select a member, `/mogi notify` to ping the first 12, and `/mogi end` to close the queue. One of the 12 starters can also close it after it has been full for 40 minutes.
 
 During voting, a departing starter opens a new vote if there is a standby to promote, or reopens the queue to fill the spot. Once teams are drawn, starters should contact staff or a Reporter to be replaced. `/mogi remove` moves the first standby into the same team slot without rerolling. If no standby is waiting, leave the lineup intact until a substitute joins or a queue operator ends it. For a match already in progress, follow Lounge sub rules and report the actual result through `/table` in the configured submission channel.
 
 While a queue is open, the bot warns players after about 25 minutes without a check-in. Use `/mogi touch` to keep your spot. Players get five minutes after the warning is sent; delayed warnings delay removal too. Empty open queues can close after about 30 minutes of inactivity. Full or retained playing rooms close automatically two hours after the room last filled, so an abandoned queue cannot block the tier. Closure does not submit any results.
 
-The roster, votes and saved team draw survive a restart. If buttons on an older vote stop responding, use `/mogi vote` before the deadline. Reporters still use the existing confirmation flow for `/table`.
+The roster, votes and saved team draw survive a restart. If a restart interrupts buttons on an old post, use the equivalent slash command. Use `/mogi vote` to vote before the deadline. Reporters still use the existing confirmation flow for `/table`.
 
 ## Open the next queue and recruit
 
-After race eight has actually ended, a Reporter or staff member who is not racing in that room can run `/esn mogi_id:<current ID> race_eight_complete:true` in the tier queue channel. Confirm the current mogi ID before running it. The bot does not track race numbers. In the lab, use `/v2mogi esn`.
+After race eight has actually ended, a Reporter or staff member who is not racing in that room can run `/esn race_eight_complete:true` in the tier queue channel. It uses the current room in that channel. The bot does not track race numbers. In the lab, use `/v2mogi esn`.
 
-The next queue opens empty. The previous room keeps its starters, team draw and score template. Its starters cannot join another tier while they are still recorded as playing; its standbys are free to join the new queue and are not entered automatically. Use `/mogi room mogi_id:<previous ID>` to retrieve the old room. When it finishes, a Reporter or staff member should run `/mogi finish mogi_id:<previous ID>` to release its starters. The two-hour cutoff is a fallback for abandoned rooms, not an indication that a race ended. The Reporter submits actual results through `/table` as usual.
+The next queue opens empty. The previous room keeps its starters, team draw and score template. Its starters cannot join another tier while they are still recorded as playing; its standbys are free to join the new queue and are not entered automatically. Use `/mogi room` to retrieve the old room. When it finishes, a Reporter or staff member should run `/mogi finish` to release its starters. If more than one room matches, a private list shows the format, handoff time and sample player names so you can choose the right room. The two-hour cutoff is a fallback for abandoned rooms, not an indication that a race ended. The Reporter submits actual results through `/table` as usual; those results still have table IDs.
 
 Reporters and staff can use `/p`, `/next`, or `/mogi recruit` to show how many starters are needed and ping the configured recruitment role for that tier. These commands share a five-minute cooldown per tier, even if a queue closes and reopens. Recruitment is only available while a queue is open and still needs starters.
 
@@ -40,14 +40,15 @@ Use [255MP’s hosted MogiBot documentation](https://255mp.github.io/) for the o
 
 | Hosted feature | Status in this release |
 | --- | --- |
-| Open/join/drop, 12 starters + 3 standbys, automatic format poll and team draw | Available. Use `/start`, `/can` or `/c`, `/drop` or `/d`, and `/teams`. |
-| Current lineup and MMR | Available via `/list`, `/l`, `/s`, `/lineup`, `/lu`, `/mmrlu`, and `/lrlu` (MMR fallback; the Lounge has no separate LR). |
+| Start/can/drop, 12 starters + 3 standbys, automatic format poll and team draw | Available. Opening posts have Can, Can Host, Drop and Lineup buttons. The full-room post has format buttons. The slash commands also work. |
+| Current lineup and MMR | Private replies via `/list`, `/l`, `/s`, `/lineup`, `/lu`, `/mmrlu`, and `/lrlu` label ratings with `MMR` or show `Unplaced` (the Lounge has no separate LR). |
 | Active queues and lineups | `/mogilist` or `/ml` summarizes queues; `/mogilistlineup` or `/mllu` shows each full roster. Both replies are private and include only accessible channels. |
 | Drop from all queues | `/dropall` or `/da` leaves your seat across enabled tiers. V2 permits one active seat, and neither drop command bypasses the active-room substitute requirement. |
 | End, remove, notify starters and view vote tally | Available under `/mogi` and as `/end`, `/remove` or `/r`, `/notify`, and `/votes`. Removal uses a member rather than a mutable lineup number. |
 | `/esn`, `/next`, `/p` | Available. A non-racing Reporter or staff member confirms race eight and starts the next queue without losing the previous roster. Recruitment pings use the dedicated tier role and a shared five-minute cooldown. |
 | Idle warning, idle removal and full-room auto-end | Warning at about 25 minutes of waiting, five minutes to check in after delivery, and automatic closure of full or retained rooms two hours after filling. |
-| Volunteer hosting (`/canhost`, `/ch`, `/host`), bagging (`/canbag`, `/cb`), and friend code storage | Missing; hosting and friend code sharing remain manual. These were optional settings on hosted MogiBot. |
+| Volunteer hosting | Can Host, `/canhost` and `/ch` flag host volunteers. Lineup shows the flag; the players still choose a host, who shares the room code. |
+| Bagging (`/canbag`, `/cb`) and friend code storage | Not included. Can Host does not request a friend code. |
 | Multiple queue membership, channel-level controls, sticky lists, role overrides and bulk reset | No direct parity. V2 enforces one active lineup per player and uses configured tier channels and existing Lounge roles. |
 | 5v5/6v6, separate RandomBot/FriendBot commands, disabled queue move/swap commands | Outside this release. The Lounge’s active S9 result formats are FFA, 2v2, 3v3 and 4v4. |
 

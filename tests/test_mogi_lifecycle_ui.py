@@ -3,7 +3,7 @@
 import importlib.util
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 from v2.lab_store import LabError
 
@@ -19,6 +19,7 @@ class MogiLifecycleUITest(unittest.IsolatedAsyncioTestCase):
         self.queues = SimpleNamespace(
             esn=Mock(return_value={'id': 12, 'previous_id': 11}),
             finish=Mock(return_value={'id': 11}),
+            lineup=Mock(return_value={'id': 11}),
             room=Mock(return_value={'id': 11, 'state': 'playing', 'team_size': 2,
                                     'teams': [[222, 333]], 'players': [
                                         {'user_id': 222, 'name': 'Racer A'},
@@ -27,6 +28,9 @@ class MogiLifecycleUITest(unittest.IsolatedAsyncioTestCase):
             recruit=Mock(return_value={'id': 12, 'needed': 4}),
             warning_targets=Mock(return_value=[222, 333]),
         )
+        self.queues.rooms = Mock(return_value=[
+            {**self.queues.room.return_value, 'handed_off_at': 0},
+        ])
         self.route = {'tier': 'tier-all', 'submission_channel_id': 200, 'recruitment_role_id': 400}
         self.routes = {200: self.route}
         self.role = SimpleNamespace(id=400, mentionable=True)
@@ -47,39 +51,79 @@ class MogiLifecycleUITest(unittest.IsolatedAsyncioTestCase):
     async def test_esn_needs_permission_and_explicit_race_eight_confirmation(self):
         self.assertIs(self.aliases['esn'], self.group['esn'])
         self.ctx.author.reporter = False
-        await self.aliases['esn'](self.ctx, 11, True)
+        await self.aliases['esn'](self.ctx, True)
         self.ctx.author.reporter = True
-        await self.aliases['esn'](self.ctx, 11, False)
+        await self.aliases['esn'](self.ctx, False)
+        self.queues.lineup.assert_not_called()
         self.queues.esn.assert_not_called()
         self.channel.send.assert_not_awaited()
 
-        await self.aliases['esn'](self.ctx, 11, True)
+        await self.aliases['esn'](self.ctx, True)
+        self.queues.lineup.assert_called_once_with(200)
         self.queues.esn.assert_called_once_with(200, 101, 11)
         arguments = self.channel.send.await_args
-        self.assertIn('Mogi #12 is open', arguments.args[0])
-        self.assertIn('Mogi #11 is still racing', arguments.args[0])
+        self.assertIn('The next mogi is open', arguments.args[0])
+        self.assertIn('The previous room is still racing', arguments.args[0])
+        self.assertNotRegex(arguments.args[0], r'#\d+')
         self.assertEqual(arguments.kwargs['allowed_mentions'].to_dict()['parse'], [])
         self.assertTrue(self.ctx.followup.send.await_args.kwargs['ephemeral'])
 
     async def test_room_and_finish_target_old_mogi_with_current_channel_gates(self):
         self.ctx.author.reporter = False
-        await self.group['room'](self.ctx, 11)
+        await self.group['room'](self.ctx)
+        self.queues.rooms.assert_called_once_with(200, playing_only=False)
         self.queues.room.assert_called_once_with(200, 11)
         message = self.ctx.followup.send.await_args.args[0]
         self.assertIn('Racer A / Racer B', message)
         self.assertIn('Reporter: run `/table`', message)
+        self.assertNotRegex(message, r'(?<!<)#\d+')
         self.assertTrue(self.ctx.followup.send.await_args.kwargs['ephemeral'])
 
-        await self.group['finish'](self.ctx, 11)
+        await self.group['finish'](self.ctx)
         self.queues.finish.assert_not_called()
         self.ctx.author.reporter = True
         self.ctx.channel_id = 201
-        await self.group['finish'](self.ctx, 11)
+        await self.group['finish'](self.ctx)
         self.queues.finish.assert_not_called()
         self.ctx.channel_id = 200
-        await self.group['finish'](self.ctx, 11)
+        await self.group['finish'](self.ctx)
+        self.queues.rooms.assert_called_with(200, playing_only=True)
         self.queues.finish.assert_called_once_with(200, 11, 101)
-        self.assertIn('Mogi #11 finished', self.ctx.followup.send.await_args.args[0])
+        self.assertIn('A racing room is finished', self.channel.send.await_args.args[0])
+        self.assertNotRegex(self.channel.send.await_args.args[0], r'#\d+')
+        self.assertIn('Room finished', self.ctx.followup.send.await_args.args[0])
+        self.assertTrue(self.ctx.followup.send.await_args.kwargs['ephemeral'])
+
+    async def test_finish_uses_a_private_named_picker_when_multiple_rooms_are_racing(self):
+        self.queues.rooms.return_value.append({
+            **self.queues.rooms.return_value[0], 'id': 27, 'handed_off_at': 3600,
+        })
+        await self.group['finish'](self.ctx)
+        self.queues.finish.assert_not_called()
+        reply = self.ctx.followup.send.await_args
+        self.assertEqual(reply.args[0], 'Choose a racing room to finish.')
+        self.assertTrue(reply.kwargs['ephemeral'])
+        view = reply.kwargs['view']
+        self.addCleanup(view.stop)
+        selected = view.select.options[1]
+        self.assertEqual(selected.label, '2v2 · Jan 01, 01:00 UTC')
+        self.assertNotEqual(selected.value, '27')
+        interaction = SimpleNamespace(
+            guild_id=100, channel_id=201, user=self.ctx.author,
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        with patch.object(type(view.select), 'values', new_callable=PropertyMock,
+                          return_value=[selected.value]):
+            await view.select.callback(interaction)
+            interaction.response.send_message.assert_awaited_once()
+            self.queues.finish.assert_not_called()
+            interaction.channel_id = 200
+            await view.select.callback(interaction)
+        self.queues.finish.assert_called_once_with(200, 27, 101)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        self.assertTrue(interaction.followup.send.await_args.kwargs['ephemeral'])
+        self.assertNotRegex(self.channel.send.await_args.args[0], r'#\d+')
 
     async def test_recruit_validates_permission_and_role_before_consuming_shared_cooldown(self):
         self.assertIs(self.aliases['p'], self.aliases['next'])

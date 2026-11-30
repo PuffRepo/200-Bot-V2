@@ -67,6 +67,7 @@ class MogiQueueTest(unittest.TestCase):
         self.queues.start(11,1)
         with self.assertRaisesRegex(LabError,'not in an active queue'):
             self.queues.drop_all([11],1)
+        self.now+=15
         self.assertEqual(self.queues.drop_all([10,11],1)['channel_id'],10)
         self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
         self.assertEqual(self.queues.lineup(11)['players'],[])
@@ -82,6 +83,71 @@ class MogiQueueTest(unittest.TestCase):
             self.queues.drop_all([10],1)
         self.assertEqual(len(self.queues.drop_all([10],13)['players']),12)
         self.assertEqual(self.queues.teams(10)['teams'],before)
+
+    def test_drop_wait_is_persistent_exact_and_checkins_do_not_reset_it(self):
+        self.now+=0.25
+        self.fill(count=2)
+        with self.assertRaisesRegex(LabError,'Wait 15 more seconds'):
+            self.queues.drop(10,1)
+        self.queues=self.make_queue()
+        self.now+=14.75
+        self.queues.touch(10,1)
+        with self.assertRaisesRegex(LabError,'Wait 1 more second'):
+            self.queues.drop_all([10],1)
+        self.now+=0.25
+        self.queues.drop(10,1)
+        self.queues.join(10,3)
+        self.queues.remove(10,3)
+        self.assertEqual([p['user_id'] for p in self.queues.lineup(10)['players']],[2])
+
+    def test_migration_does_not_add_a_drop_wait_to_an_existing_seat(self):
+        self.fill(count=2)
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE mogi_players DROP COLUMN drop_after')
+        self.queues=self.make_queue()
+        self.assertEqual([p['user_id'] for p in self.queues.drop(10,1)['players']],[2])
+
+    def test_queue_buttons_cannot_change_another_queue_even_in_the_same_channel(self):
+        self.fill(count=2)
+        old=self.queues.lineup(10)['id']
+        self.queues.end(10,18,privileged=True)
+        with self.assertRaisesRegex(LabError,'older mogi'):
+            self.queues.lineup(10,expected_queue_id=old)
+        new=self.queues.start(10,18)['id']
+        self.queues.join(10,1,expected_queue_id=new)
+        with self.assertRaisesRegex(LabError,'older mogi'):
+            self.queues.join(10,3,expected_queue_id=old,can_host=True)
+        self.now+=15
+        with self.assertRaisesRegex(LabError,'older mogi'):
+            self.queues.drop(10,1,expected_queue_id=old)
+        self.assertEqual([p['user_id'] for p in self.queues.lineup(10)['players']],[1])
+
+    def test_can_host_can_create_or_upgrade_a_seat_without_moving_it(self):
+        q=self.queues.start(10,18)
+        self.queues.join(10,1)
+        host=self.queues.join(10,2,can_host=True)
+        self.assertEqual(host['hosts'],[2])
+        self.queues=self.make_queue()
+        updated=self.queues.join(10,1,expected_queue_id=q['id'],can_host=True)
+        self.assertTrue(updated['host_changed'])
+        self.assertEqual(updated['hosts'],[1,2])
+        self.assertEqual([p['user_id'] for p in updated['players']],[1,2])
+        with self.assertRaisesRegex(LabError,'already volunteered'):
+            self.queues.join(10,1,can_host=True)
+        self.now+=15
+        self.assertEqual(self.queues.drop(10,1)['hosts'],[2])
+
+    def test_saved_room_choices_are_tier_scoped_and_show_finished_status(self):
+        old=self.draw_teams()
+        self.queues.esn(10,18,old['id'])
+        self.assertEqual(self.queues.rooms(11),[])
+        [current]=self.queues.rooms(10,playing_only=True)
+        self.assertEqual(current['id'],old['id'])
+        self.assertEqual(current['handed_off_at'],self.now)
+        self.assertEqual(current['state'],'playing')
+        self.queues.finish(10,old['id'],18)
+        self.assertEqual(self.queues.rooms(10,playing_only=True),[])
+        self.assertEqual(self.queues.rooms(10)[0]['state'],'closed')
 
     def test_full_notice_vote_deadline_change_vote_and_restart(self):
         state=self.fill(default=4,count=13)
@@ -109,6 +175,7 @@ class MogiQueueTest(unittest.TestCase):
     def test_standby_promotion_invalidates_old_buttons_and_keeps_saved_teams(self):
         full=self.fill(count=15)
         self.queues.vote(10,1,1)
+        self.now+=15
         promoted=self.queues.drop(10,1)
         self.assertEqual(promoted['promoted'],13)
         self.assertEqual(sum(promoted['vote_counts'].values()),0)
@@ -125,6 +192,7 @@ class MogiQueueTest(unittest.TestCase):
 
     def test_starter_departure_without_sub_reopens_and_rebuilds_vote(self):
         self.fill()
+        self.now+=15
         dropped=self.queues.drop(10,1)
         self.assertTrue(dropped['reopened'])
         self.assertEqual(dropped['state'],'open')
