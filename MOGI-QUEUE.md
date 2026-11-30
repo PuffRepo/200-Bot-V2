@@ -4,8 +4,8 @@ The V2 mogi queue replaces the gathering, format vote and team draw. The host st
 
 ## Queue a mogi
 
-1. In your tier's queue channel, run `/mogi start` to open an empty queue. Use `/mogi join` to take a spot, `/mogi lineup` to check the roster and current S9 MMR, and `/mogi drop` to leave. Players can join only one active queue or lineup at a time. The production shortcuts `/start`, `/can`, `/c`, `/list`, and `/drop` work in the same channels.
-2. The first 12 players start the format vote; up to three later players are listed as standbys in order. Only the 12 starters vote, using the announcement buttons or `/mogi vote`. The vote runs for 60 seconds and supports FFA, 2v2, 3v3 and 4v4. In a tie, the opening format wins if it is among the tied formats; otherwise the smallest tied team size wins. The optional `format_size` on `/mogi start` defaults to 2 (2v2), and decides the format when no votes are cast.
+1. In your tier's queue channel, run `/mogi start` to open an empty queue. Use `/mogi join` to take a spot, `/mogi lineup` to check the roster and current S9 MMR, and `/mogi drop` to leave. Players can join only one active queue or lineup at a time. The production shortcuts `/start`, `/can` or `/c`, `/list` or `/l`, and `/drop` or `/d` work in the same channels. Use `/da` from any enabled queue channel to leave your own active slot, including in another tier.
+2. The first 12 players start the format vote; up to three later players are listed as standbys in order. Only the 12 starters vote, using the announcement buttons or `/mogi vote`. Use `/votes` to see the open tally or the winning format after it closes. The vote runs for 60 seconds and supports FFA, 2v2, 3v3 and 4v4. In a tie, the opening format wins if it is among the tied formats; otherwise the smallest tied team size wins. The optional `format_size` on `/mogi start` defaults to 2 (2v2), and decides the format when no votes are cast.
 3. The bot draws teams once and saves them. Use `/mogi teams` to recover the draw and the Reporter's score template. The host shares their Friend Code and opens the room with the Lounge settings: 200cc, No Teams, Normal Items, Hard COM, All Vehicles, 12 races.
 4. Use `/mogi list` to inspect queues in channels you can view. Staff or a Reporter can use `/mogi remove` to select a member, `/mogi notify` to ping the first 12, and `/mogi end` to close the queue. One of the 12 starters can also close it after it has been full for 40 minutes.
 
@@ -31,14 +31,18 @@ Use [255MP’s hosted MogiBot documentation](https://255mp.github.io/) for the o
 
 | Hosted feature | Status in this release |
 | --- | --- |
-| Open/join/drop, 12 starters + 3 standbys, lineup with MMR, automatic format poll and team draw | Available. Use `/start`, `/can`, `/c`, `/drop`, `/list` or the corresponding `/mogi` commands. `/mogi lineup` serves the `/mmrlu` use case. |
-| End, remove, notify starters, list active queues, see teams | Available under `/mogi`. Removal uses a member rather than a mutable lineup number. Active queue list includes only channels the caller can view. |
-| `/esn`, `/next`, `/p` | Missing. Priority follow-up: next-mogi handoff while the current room is still playing, then recruitment pings limited to the designated tier role. |
+| Open/join/drop, 12 starters + 3 standbys, automatic format poll and team draw | Available. Use `/start`, `/can` or `/c`, `/drop` or `/d`, and `/teams`. |
+| Current lineup and MMR | Available via `/list`, `/l`, `/s`, `/lineup`, `/lu`, `/mmrlu`, and `/lrlu` (MMR fallback; the Lounge has no separate LR). |
+| Active queues and lineups | `/mogilist` or `/ml` summarizes queues; `/mogilistlineup` or `/mllu` shows each full roster. Both replies are private and include only accessible channels. |
+| Drop from all queues | `/dropall` or `/da` leaves your seat across enabled tiers. V2 permits one active seat, and neither drop command bypasses the active-room substitute requirement. |
+| End, remove, notify starters and view vote tally | Available under `/mogi` and as `/end`, `/remove` or `/r`, `/notify`, and `/votes`. Removal uses a member rather than a mutable lineup number. |
+| `/esn`, `/next`, `/p` | Missing. First implement next-queue handoff while the current room is still playing. Then add recruitment pings using the designated tier role and a cooldown. |
 | Idle warning, idle removal and full-room auto-end | Waiting seats expire after ~30 minutes; there is a manual check-in. The hosted default warned at 25 minutes, removed 5 minutes later, and auto-ended a full mogi after 120 minutes. The warning and full-room auto-end are missing. |
-| `/votes`, all-queue lineups (`/mllu`), extra shortcuts | Missing. V2 shows the vote deadline and has an active-queue summary, but neither a live tally nor all rosters at once. |
-| Volunteer hosting (`/ch`, `/host`), bagging (`/cb`), and friend code storage | Missing; hosting and friend code sharing remain manual. These were optional settings on hosted MogiBot. |
-| Multiple queue membership, `/dropall`, channel-level controls, sticky lists, role overrides and bulk reset | No direct parity. V2 enforces one active lineup per player and uses configured tier channels and existing Lounge roles. |
+| Volunteer hosting (`/canhost`, `/ch`, `/host`), bagging (`/canbag`, `/cb`), and friend code storage | Missing; hosting and friend code sharing remain manual. These were optional settings on hosted MogiBot. |
+| Multiple queue membership, channel-level controls, sticky lists, role overrides and bulk reset | No direct parity. V2 enforces one active lineup per player and uses configured tier channels and existing Lounge roles. |
 | 5v5/6v6, separate RandomBot/FriendBot commands, disabled queue move/swap commands | Outside this release. The Lounge’s active S9 result formats are FFA, 2v2, 3v3 and 4v4. |
+
+For the `/esn` follow-up, retain the old roster and team draw for the Reporter, keep its starters out of the new queue while they are playing, and give a human a way to confirm race-eight eligibility. An end/start shortcut alone would lose the active-room protection.
 
 ## Correct two teammate scores after publication
 

@@ -56,6 +56,27 @@ class MogiQueueTest(unittest.TestCase):
         self.assertEqual(sum(r is not None for r in results),1)
         with self.assertRaisesRegex(LabError,'active mogi'):self.queues.start(10,2)
 
+    def test_dropall_leaves_the_callers_own_seat_across_enabled_tiers(self):
+        self.fill(count=2)
+        self.queues.start(11,1)
+        with self.assertRaisesRegex(LabError,'not in an active queue'):
+            self.queues.drop_all([11],1)
+        self.assertEqual(self.queues.drop_all([10,11],1)['channel_id'],10)
+        self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
+        self.assertEqual(self.queues.lineup(11)['players'],[])
+        with self.assertRaisesRegex(LabError,'not in an active queue'):
+            self.queues.drop_all([10,11],1)
+
+    def test_dropall_cannot_drop_a_finalized_starter_but_standby_can_leave(self):
+        self.fill(count=13)
+        self.now+=60
+        self.queues.finalize_due([10])
+        before=self.queues.teams(10)['teams']
+        with self.assertRaisesRegex(LabError,'arrange a substitute'):
+            self.queues.drop_all([10],1)
+        self.assertEqual(len(self.queues.drop_all([10],13)['players']),12)
+        self.assertEqual(self.queues.teams(10)['teams'],before)
+
     def test_full_notice_vote_deadline_change_vote_and_restart(self):
         state=self.fill(default=4,count=13)
         self.assertEqual(self.queues.finalize_due([10])[0][0],'full')

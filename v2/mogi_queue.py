@@ -151,46 +151,59 @@ class MogiQueues:
     def remove(self, channel_id, user_id):
         return self._remove(channel_id,user_id,True)
 
+    def drop_all(self, channel_ids, user_id):
+        """Leave the caller's one active seat anywhere among the enabled tier queues."""
+        channels = set(channel_ids)
+        with self._transaction() as (db, now):
+            q = db.execute("""SELECT q.* FROM mogi_queues q JOIN mogi_players p ON q.id=p.queue_id
+                              WHERE p.user_id=? AND q.season=? AND q.state!='closed'""",
+                           (user_id,self._season(db))).fetchone()
+            if q is None or q['channel_id'] not in channels:
+                raise LabError('You are not in an active queue.')
+            return self._remove_player(db, now, q, user_id, False)
+
     def _remove(self, channel_id, user_id, operator):
         with self._transaction() as (db, now):
-            q = self._queue(db,channel_id)
-            ordered = self._ordered(db,q['id'])
-            roster = [r['user_id'] for r in ordered]
-            if user_id not in roster:
-                raise LabError('That player is not in this queue.')
-            starter = roster.index(user_id)<STARTERS
-            if starter and q['teams']:
-                if not operator:
-                    raise LabError('Teams are set. Ask a Reporter or staff member to arrange a substitute.')
-                if len(roster)==STARTERS:
-                    raise LabError('No standby is available. Have a substitute join the queue first, or close the mogi.')
-            db.execute('DELETE FROM mogi_players WHERE queue_id=? AND user_id=?',(q['id'],user_id))
-            db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,q['id']))
-            promoted = None
-            reopened = False
-            full_now = False
-            teams_changed = False
-            if q['state']=='full' and starter:
-                if len(roster)>STARTERS:
-                    promoted = roster[STARTERS]
-                    db.execute('UPDATE mogi_players SET position=? WHERE queue_id=? AND user_id=?',
-                               (ordered[roster.index(user_id)]['position'],q['id'],promoted))
-                    if q['teams']:
-                        teams = [[promoted if uid==user_id else uid for uid in team] for team in json.loads(q['teams'])]
-                        db.execute('UPDATE mogi_queues SET teams=?,team_revision=team_revision+1 WHERE id=?',
-                                   (json.dumps(teams),q['id']))
-                        teams_changed = True
-                    else:
-                        self._start_vote(db,q['id'],now)
-                        full_now = True
+            return self._remove_player(db, now, self._queue(db,channel_id), user_id, operator)
+
+    def _remove_player(self, db, now, q, user_id, operator):
+        ordered = self._ordered(db,q['id'])
+        roster = [r['user_id'] for r in ordered]
+        if user_id not in roster:
+            raise LabError('That player is not in this queue.')
+        starter = roster.index(user_id)<STARTERS
+        if starter and q['teams']:
+            if not operator:
+                raise LabError('Teams are set. Ask a Reporter or staff member to arrange a substitute.')
+            if len(roster)==STARTERS:
+                raise LabError('No standby is available. Have a substitute join the queue first, or close the mogi.')
+        db.execute('DELETE FROM mogi_players WHERE queue_id=? AND user_id=?',(q['id'],user_id))
+        db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,q['id']))
+        promoted = None
+        reopened = False
+        full_now = False
+        teams_changed = False
+        if q['state']=='full' and starter:
+            if len(roster)>STARTERS:
+                promoted = roster[STARTERS]
+                db.execute('UPDATE mogi_players SET position=? WHERE queue_id=? AND user_id=?',
+                           (ordered[roster.index(user_id)]['position'],q['id'],promoted))
+                if q['teams']:
+                    teams = [[promoted if uid==user_id else uid for uid in team] for team in json.loads(q['teams'])]
+                    db.execute('UPDATE mogi_queues SET teams=?,team_revision=team_revision+1 WHERE id=?',
+                               (json.dumps(teams),q['id']))
+                    teams_changed = True
                 else:
-                    db.execute('DELETE FROM mogi_votes WHERE queue_id=?',(q['id'],))
-                    db.execute("""UPDATE mogi_queues SET state='open',full_at=NULL,vote_deadline=NULL,
-                                  team_size=NULL,teams=NULL WHERE id=?""",(q['id'],))
-                    db.execute('UPDATE mogi_players SET touched_at=? WHERE queue_id=?',(now,q['id']))
-                    reopened = True
-            return self._state(db,q['id'],promoted=promoted,reopened=reopened,full_now=full_now,
-                               teams_changed=teams_changed)
+                    self._start_vote(db,q['id'],now)
+                    full_now = True
+            else:
+                db.execute('DELETE FROM mogi_votes WHERE queue_id=?',(q['id'],))
+                db.execute("""UPDATE mogi_queues SET state='open',full_at=NULL,vote_deadline=NULL,
+                              team_size=NULL,teams=NULL WHERE id=?""",(q['id'],))
+                db.execute('UPDATE mogi_players SET touched_at=? WHERE queue_id=?',(now,q['id']))
+                reopened = True
+        return self._state(db,q['id'],promoted=promoted,reopened=reopened,full_now=full_now,
+                           teams_changed=teams_changed)
 
     def touch(self, channel_id, user_id):
         with self._transaction() as (db, now):

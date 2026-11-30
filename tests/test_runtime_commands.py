@@ -45,10 +45,55 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             enabled=await self.construct('production')
         self.assertNotIn('mogi',disabled)
         self.assertIn('table',disabled)
-        self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','list'})
+        self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','d','dropall','da','list','l','s','lu',
+            'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','notify','remove','r'})
         mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
         self.assertEqual({c.name for c in mogi.subcommands},
-                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch'})
+                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups'})
+
+    async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
+        async def exercise(bot,runtime):
+            commands={c.name:c for c in bot.pending_application_commands}
+            group=commands['mogi']
+            handlers={c.name:c for c in group.subcommands}
+            for alias, handler in [('d','drop'),('l','lineup'),('s','lineup'),('ml','list'),
+                                   ('mllu','lineups'),('da','dropall'),('votes','votes'),('r','remove')]:
+                self.assertIs(commands[alias].callback,handlers[handler].callback)
+            actor=SimpleNamespace(id=101,roles=[],guild_permissions=SimpleNamespace(manage_guild=False))
+            guild=SimpleNamespace(get_channel=lambda cid:SimpleNamespace(
+                permissions_for=lambda _:SimpleNamespace(view_channel=cid==200)))
+            ctx=SimpleNamespace(author=actor,guild=guild,guild_id=runtime['guild_id'],channel_id=200,
+                respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
+            callback=handlers['join'].callback
+            join=dict(zip(callback.__code__.co_freevars,(x.cell_contents for x in callback.__closure__)))['join']
+            queues=dict(zip(join.__code__.co_freevars,(x.cell_contents for x in join.__closure__)))['queues']
+            with queues.store.connect() as db:
+                db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                               [(i,'Player '+str(i)) for i in range(101,114)])
+            queues.start(202,101)
+            queues.join(202,101)
+            queues.start(200,102)
+            for uid in range(102,114):
+                queues.join(200,uid)
+            queues.vote(200,102,3)
+            await commands['mllu'].callback(ctx)
+            msg=ctx.followup.send.call_args.args[0]
+            self.assertIn('Player 102',msg)
+            self.assertNotIn('<#202>',msg)
+            self.assertNotIn('Player 101',msg)
+            self.assertTrue(ctx.followup.send.call_args.kwargs['ephemeral'])
+            await commands['votes'].callback(ctx)
+            self.assertIn('3v3: 1',ctx.followup.send.call_args.args[0])
+            await commands['da'].callback(ctx)
+            self.assertEqual(queues.lineup(202)['players'],[])
+            self.assertEqual(len(queues.lineup(200)['players']),12)
+            actor.id=102
+            actor.roles=[SimpleNamespace(id=runtime['roles']['loungeless'])]
+            await commands['d'].callback(ctx)
+            self.assertIn('restricted',ctx.respond.call_args.args[0])
+            self.assertEqual(len(queues.lineup(200)['players']),12)
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all,tier-c'}):
+            await self.construct('production',exercise)
 
     async def test_swapscore_routes_and_confirms_for_the_original_reporter_only(self):
         async def exercise(bot,runtime):

@@ -223,6 +223,17 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
     async def drop_command(ctx: discord.ApplicationContext):
         await drop(ctx)
 
+    @group.command(name='dropall', description='Leave your active queue across the enabled tiers')
+    async def drop_all_command(ctx: discord.ApplicationContext):
+        if not await authorize(ctx):
+            return
+        await ctx.defer(ephemeral=True)
+        try:
+            await asyncio.to_thread(queues.drop_all,tuple(routes),ctx.author.id)
+        except LabError as error:
+            return await send(ctx,str(error))
+        await send(ctx,'You left your active mogi queue.')
+
     @group.command(name='touch', description='Check in to keep your waiting spot')
     async def touch_command(ctx: discord.ApplicationContext):
         state = await execute(ctx, queues.touch, ctx.author.id)
@@ -259,20 +270,47 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             return await send(ctx, str(error))
         await send(ctx, f"Closed mogi #{state['id']}. Any results still use the normal Reporter submission.", public=True)
 
-    @group.command(name='list', description='List active queues in Lounge channels you can view')
-    async def list_command(ctx: discord.ApplicationContext):
+    def visible_channels(ctx):
+        return [channel_id for channel_id in routes
+                if (channel:=ctx.guild.get_channel(channel_id)) is not None
+                and channel.permissions_for(ctx.author).view_channel]
+
+    async def active_list(ctx, *, with_rosters=False):
         if not await authorize(ctx):
             return
         await ctx.defer(ephemeral=True)
-        destinations = []
-        for channel_id in routes:
-            channel = ctx.guild.get_channel(channel_id)
-            if channel is not None and channel.permissions_for(ctx.author).view_channel:
-                destinations.append(channel_id)
+        destinations = visible_channels(ctx)
         states = await asyncio.to_thread(queues.active, destinations)
-        lines = [f"<#{row['channel_id']}>: {min(len(row['players']), ROOM_SIZE)}/{ROOM_SIZE}"
-                 f"{' · full' if row['state']=='full' else ''}" for row in states]
-        await send(ctx, '\n'.join(lines) if lines else 'There are no active queues you can view.')
+        if not states:
+            return await send(ctx, 'There are no active queues you can view.')
+        if with_rosters:
+            for row in states:
+                await send(ctx, f"<#{row['channel_id']}>\n"+_lineup(row))
+        else:
+            lines = [f"<#{row['channel_id']}>: {min(len(row['players']), ROOM_SIZE)}/{ROOM_SIZE}"
+                     f"{' · full' if row['state']=='full' else ''}" for row in states]
+            await send(ctx, '\n'.join(lines))
+
+    @group.command(name='list', description='Summarize active queues in Lounge channels you can view')
+    async def list_command(ctx: discord.ApplicationContext):
+        await active_list(ctx)
+
+    @group.command(name='lineups', description='Show active rosters in Lounge channels you can view')
+    async def lineups_command(ctx: discord.ApplicationContext):
+        await active_list(ctx, with_rosters=True)
+
+    @group.command(name='votes', description='Show the current format vote tally')
+    async def votes_command(ctx: discord.ApplicationContext):
+        state = await execute(ctx, queues.lineup)
+        if state is None:
+            return
+        if state['state']!='full' or (state['vote_deadline'] is None and state['team_size'] is None):
+            return await send(ctx, 'There is no format vote for this lineup yet.')
+        if state['team_size'] is not None:
+            return await send(ctx, f"Voting ended for mogi #{state['id']}. Final format: {FORMAT_NAMES[state['team_size']]}.")
+        counts = state['vote_counts']
+        tally = '\n'.join(f"{label}: {counts[size]}" for size,label in FORMAT_NAMES.items())
+        await send(ctx,f"**Mogi #{state['id']} format vote**\n{tally}\nVote closes <t:{state['vote_deadline']}:R>.")
 
     @group.command(name='vote', description='Vote for the format once 12 starters are queued')
     async def vote_command(ctx: discord.ApplicationContext,
@@ -293,25 +331,22 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
     bot.add_application_command(group)
     commands = [group]
     if name == 'mogi':
-        @bot.slash_command(name='start', description='Open a mogi queue', guild_ids=[guild_id])
-        async def start_alias(ctx: discord.ApplicationContext):
-            await start(ctx, 2)
-
-        @bot.slash_command(name='can', description='Join the active mogi queue', guild_ids=[guild_id])
-        async def can_alias(ctx: discord.ApplicationContext):
-            await join(ctx)
-
-        @bot.slash_command(name='c', description='Join the active mogi queue', guild_ids=[guild_id])
-        async def c_alias(ctx: discord.ApplicationContext):
-            await join(ctx)
-
-        @bot.slash_command(name='drop', description='Leave the active mogi queue', guild_ids=[guild_id])
-        async def drop_alias(ctx: discord.ApplicationContext):
-            await drop(ctx)
-
-        @bot.slash_command(name='list', description='Show the current mogi lineup', guild_ids=[guild_id])
-        async def list_alias(ctx: discord.ApplicationContext):
-            await lineup(ctx)
-
-        commands.extend((start_alias, can_alias, c_alias, drop_alias, list_alias))
+        aliases = (
+            (('start',), start_command),
+            (('can','c'), join_command),
+            (('drop','d'), drop_command),
+            (('dropall','da'), drop_all_command),
+            (('list','l','s','lu','lineup','mmrlu','lrlu'), lineup_command),
+            (('mogilist','ml'), list_command),
+            (('mogilistlineup','mllu'), lineups_command),
+            (('votes',), votes_command),
+            (('teams',), teams_command),
+            (('end',), end_command),
+            (('notify',), notify_command),
+            (('remove','r'), remove_command),
+        )
+        for names, source in aliases:
+            for alias in names:
+                commands.append(bot.slash_command(name=alias, description=source.description,
+                                                  guild_ids=[guild_id])(source.callback))
     return commands
