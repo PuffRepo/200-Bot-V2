@@ -38,6 +38,18 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             if exercise:await exercise(bots[0],runtime)
             return {c.name for c in bots[0].pending_application_commands}
 
+    async def test_mogi_commands_are_opt_in_and_keep_the_table_command(self):
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0'}):
+            disabled=await self.construct('production')
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+            enabled=await self.construct('production')
+        self.assertNotIn('mogi',disabled)
+        self.assertIn('table',disabled)
+        self.assertEqual(enabled-disabled,{'mogi','start','can','c','drop','list'})
+        mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
+        self.assertEqual({c.name for c in mogi.subcommands},
+                         {'start','join','drop','lineup','remove','notify','end','list','vote','teams','touch'})
+
     async def test_registered_member_flag_request_and_staff_queue_approval(self):
         from v2.countries import player_countries
         async def exercise(bot,runtime):

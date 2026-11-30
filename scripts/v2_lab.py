@@ -872,6 +872,58 @@ async def serve_lab(token: str, runtime=None) -> int:
             "Other registered lab players start unplaced in this new season; old ratings and strikes are preserved. "
             "Use /v2ratings to inspect.",ephemeral=True)
 
+    mogi_commands=[]
+    mogi_routes={}
+    if os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED')=='1':
+        from v2.mogi_queue import MogiQueues
+        from v2.mogi_discord import register_mogi, publish_mogi_update
+        queues=MogiQueues(store)
+        if production:
+            selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
+            names={name.strip() for name in selected.split(',')}
+            if not names<=set(runtime['tiers']):
+                print('MOGI QUEUE: invalid tier selection; queues disabled.',flush=True)
+                names=set()
+            for name in sorted(names):
+                entry=runtime['tiers'][name]
+                cid=entry.get('queue_channel_id',entry['submission_channel_id'])
+                if cid in runtime['channels'].values():
+                    print(f'MOGI QUEUE: skipping {name}; queue overlaps a workflow channel.',flush=True)
+                    continue
+                mogi_routes[cid]={'tier':name,'submission_channel_id':entry['submission_channel_id']}
+        else:
+            mogi_routes[DEBUG_CHANNEL_ID]={'tier':'tier-all','submission_channel_id':DEBUG_CHANNEL_ID}
+        if mogi_routes:
+            def manage_mogi(ctx):
+                return reporter(SimpleNamespace(guild_id=ctx.guild_id,channel_id=DEBUG_CHANNEL_ID,author=ctx.author))
+            mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,restricted,manage_mogi,
+                                         name=command_name('v2mogi'))
+
+    async def mogi_maintenance():
+        retries={}
+        async def deliver(kind,state):
+            key=(kind,state['id'],state['vote_round'] if kind=='full' else state['team_revision'])
+            if retries.get(key,0)>asyncio.get_running_loop().time():
+                return
+            try:
+                message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
+                                                          restricted=restricted,table_command=command_name('v2table')),timeout=10)
+                if message_id is not None:
+                    await asyncio.to_thread(queues.mark_delivered,state,kind)
+                retries.pop(key,None)
+            except Exception as error:
+                retries[key]=asyncio.get_running_loop().time()+30
+                print(f"MOGI QUEUE: {kind} post for #{state['id']} pending ({type(error).__name__}).",flush=True)
+        while True:
+            try:
+                notices=await asyncio.to_thread(queues.finalize_due,tuple(mogi_routes))
+                await asyncio.gather(*(deliver(kind,state) for kind,state in notices))
+                now=asyncio.get_running_loop().time()
+                retries={key:when for key,when in retries.items() if when>now}
+            except Exception as error:
+                print(f'MOGI QUEUE: maintenance pending ({type(error).__name__}).',flush=True)
+            await asyncio.sleep(3)
+
     connection = asyncio.create_task(bot.start(token, reconnect=False))
     ready = asyncio.create_task(bot.wait_until_ready())
     try:
@@ -913,6 +965,17 @@ async def serve_lab(token: str, runtime=None) -> int:
                 if not permission.view_channel or not permission.send_messages:raise LabError('Bot cannot view/post in a configured workflow channel.')
             for tier in runtime['tiers']:await publisher.destination(tier)
             await members.reconcile()
+        for cid in tuple(mogi_routes):
+            try:
+                destination=bot.get_channel(cid) or await bot.fetch_channel(cid)
+                if not isinstance(destination,discord.TextChannel) or destination.guild.id!=LAB_GUILD_ID:
+                    raise LabError('Queue route must be a text channel in the target guild.')
+                perms=destination.permissions_for(destination.guild.me)
+                if not (perms.view_channel and perms.send_messages):
+                    raise LabError('Bot cannot view or send messages in the queue channel.')
+            except (discord.HTTPException,LabError) as error:
+                print(f'MOGI QUEUE: channel {cid} unavailable ({type(error).__name__}); route disabled.',flush=True)
+                del mogi_routes[cid]
         try:
             await bot.sync_commands(
                 commands=[v2country, v2status, v2verify, v2name, v2flag, v2pending, v2review, v2strike,
@@ -920,7 +983,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                           v2mmrpreview, v2strikes, *([] if production else [v2seasonstart]), v2ratings,
                           v2ratingpreview, *([] if production else [v2fixturecase]),
                           v2tableflag, v2flagresolve, v2reversalrequest, v2reversalpreview,
-                          v2corrections, correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname],
+                          v2corrections, *(mogi_commands if mogi_routes else []), correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname],
                 method="individual",
                 guild_ids=[LAB_GUILD_ID],
                 delete_existing=True,
@@ -944,8 +1007,12 @@ async def serve_lab(token: str, runtime=None) -> int:
                     try:await members.refresh_restrictions()
                     except Exception as error:print(f'Member synchronization pending ({type(error).__name__}).')
         maintenance_task=asyncio.create_task(maintenance())
+        mogi_task=asyncio.create_task(mogi_maintenance()) if mogi_routes else None
         try:await connection
         finally:
+            if mogi_task:
+                mogi_task.cancel()
+                with suppress(asyncio.CancelledError):await mogi_task
             maintenance_task.cancel()
             with suppress(asyncio.CancelledError):await maintenance_task
         return 0

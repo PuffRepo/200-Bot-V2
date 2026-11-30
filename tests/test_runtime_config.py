@@ -40,3 +40,13 @@ class RuntimeConfigTest(unittest.TestCase):
         self.assertEqual(load_runtime(self.path,require_enabled=False)['mode'],'production')
         self.config['roles']['placement']=None;self.path.write_text(json.dumps(self.config))
         with self.assertRaises(LabError):load_runtime(self.path,require_enabled=False)
+
+    def test_optional_mogi_queue_ids_must_be_distinct_tier_channels(self):
+        entry=self.config['tiers']['tier-all']
+        for conflicting in ('100','201','202',True):
+            entry['queue_channel_id']=conflicting
+            with self.assertRaises(LabError):self.load()
+        entry['queue_channel_id']='300'
+        self.assertEqual(self.load()['tiers']['tier-all']['queue_channel_id'],300)
+        self.config['tiers']['tier-c']['queue_channel_id']='300'
+        with self.assertRaises(LabError):self.load()
