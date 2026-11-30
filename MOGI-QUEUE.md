@@ -13,7 +13,7 @@ During voting, a departing starter opens a new vote if there is a standby to pro
 
 Waiting spots expire after about 30 minutes; use `/mogi touch` to renew while waiting. The roster, votes and saved team draw survive a restart. If buttons on an older vote stop responding, use `/mogi vote` before the deadline. A queue or vote only organizes the roster; Reporters still use the existing confirmation flow for `/table`.
 
-V2 does not track races or automatically open a second queue after race 8. Ask a queue operator to coordinate a handoff; follow the Lounge rules for matches already in progress.
+The existing Lounge rules allow nonparticipants to run `/esn` manually after race 8 to start the next queue. This release does not implement `/esn`. Ask a queue operator to coordinate the handoff without losing the current room’s roster. The bot does not track the race number.
 
 ## Enable for a trial
 
@@ -25,7 +25,20 @@ V2 does not track races or automatically open a second queue after race 8. Ask a
 
 If the queue needs to be taken offline, unset `LOUNGE_MOGI_QUEUE_ENABLED` (or set it to `0`) and redeploy. Tell players which tool to use for new mogis and record any ongoing lineup first; the rollback does not move it to MogiBot. Keep the existing persistent database and do not restore an old backup just to disable queues. `/table` remains available for real matches already played.
 
-The [200 Lounge joining rules](https://github.com/PuffRepo/200-lounge.com/blob/codex/s9-website-review/public/rules/en.md#iv-joining-an-event) describe the hosted workflow. The older [MogiBot source](https://github.com/255MP/mogibot/tree/master) describes the queue commands and FIFO behavior, and delegates team randomization to another bot. V2 implements the workflow directly.
+## MogiBot feature coverage
+
+Use [255MP’s hosted MogiBot documentation](https://255mp.github.io/) for the original feature inventory and the [200 Lounge joining rules](https://github.com/PuffRepo/200-lounge.com/blob/codex/s9-website-review/public/rules/en.md#iv-joining-an-event) for server policy. The [older MogiBot repository](https://github.com/255MP/mogibot/tree/master) predates some of the hosted features. The hosted documentation’s defaults are not a record of this server’s old settings.
+
+| Hosted feature | Status in this release |
+| --- | --- |
+| Open/join/drop, 12 starters + 3 standbys, lineup with MMR, automatic format poll and team draw | Available. Use `/start`, `/can`, `/c`, `/drop`, `/list` or the corresponding `/mogi` commands. `/mogi lineup` serves the `/mmrlu` use case. |
+| End, remove, notify starters, list active queues, see teams | Available under `/mogi`. Removal uses a member rather than a mutable lineup number. Active queue list includes only channels the caller can view. |
+| `/esn`, `/next`, `/p` | Missing. Priority follow-up: next-mogi handoff while the current room is still playing, then recruitment pings limited to the designated tier role. |
+| Idle warning, idle removal and full-room auto-end | Waiting seats expire after ~30 minutes; there is a manual check-in. The hosted default warned at 25 minutes, removed 5 minutes later, and auto-ended a full mogi after 120 minutes. The warning and full-room auto-end are missing. |
+| `/votes`, all-queue lineups (`/mllu`), extra shortcuts | Missing. V2 shows the vote deadline and has an active-queue summary, but neither a live tally nor all rosters at once. |
+| Volunteer hosting (`/ch`, `/host`), bagging (`/cb`), and friend code storage | Missing; hosting and friend code sharing remain manual. These were optional settings on hosted MogiBot. |
+| Multiple queue membership, `/dropall`, channel-level controls, sticky lists, role overrides and bulk reset | No direct parity. V2 enforces one active lineup per player and uses configured tier channels and existing Lounge roles. |
+| 5v5/6v6, separate RandomBot/FriendBot commands, disabled queue move/swap commands | Outside this release. The Lounge’s active S9 result formats are FFA, 2v2, 3v3 and 4v4. |
 
 ## Correct two teammate scores after publication
 
