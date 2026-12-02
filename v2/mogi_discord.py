@@ -102,6 +102,11 @@ def _player_mentions(players):
     return _user_mentions([row['user_id'] for row in players[:ROOM_SIZE]])
 
 
+def _vote_receipt(state, size):
+    return (f'Vote recorded: {FORMAT_NAMES[size]}.' if state['vote_recorded']
+            else 'Your latest vote is already recorded.')
+
+
 class VoteButtons(discord.ui.View):
     def __init__(self, queues, guild_id, state, restricted):
         super().__init__(timeout=max(1, state['vote_deadline']-time.time()))
@@ -109,17 +114,50 @@ class VoteButtons(discord.ui.View):
 
         def vote_callback(size):
             async def on_vote(interaction):
-                if (interaction.guild_id != guild_id or interaction.channel_id != channel_id
-                        or restricted(interaction.user)):
-                    return await interaction.response.send_message(
-                        'Use the Lounge queue with unrestricted access.', ephemeral=True)
-                await interaction.response.defer(ephemeral=True,invisible=False)
+                eligible = (interaction.guild_id == guild_id and interaction.channel_id == channel_id
+                            and not restricted(interaction.user))
+                age_ms = max(0, round((time.time()-interaction.created_at.timestamp())*1000))
+                ack_start = time.monotonic()
+                ack_expired = False
                 try:
-                    await asyncio.to_thread(queues.vote, channel_id, interaction.user.id, size,
-                                            queue_id=queue_id, vote_round=round_id)
+                    if not eligible:
+                        return await interaction.response.send_message(
+                            'Use the Lounge queue with unrestricted access.', ephemeral=True)
+                    await interaction.response.defer()
+                except discord.NotFound as error:
+                    if error.code != 10062:
+                        raise
+                    ack_expired = True
+                ack_ms = round((time.monotonic()-ack_start)*1000)
+
+                def report_unavailable(stage, code, result):
+                    print(f'MOGI VOTE: {stage} unavailable ({code}); queue={queue_id} round={round_id} '
+                          f'age_ms={age_ms} ack_ms={ack_ms} vote={result}', flush=True)
+
+                if not eligible:
+                    report_unavailable('ack',10062,'rejected')
+                    return
+                # Discord already delivered the signed-in player's click over the gateway.
+                # An expired reply token need not discard it. The DB still checks the
+                # deadline and exact round, and a later click or /vote takes precedence.
+                try:
+                    vote = await asyncio.to_thread(queues.vote, channel_id, interaction.user.id, size,
+                                                   queue_id=queue_id, vote_round=round_id,
+                                                   interaction_id=interaction.id)
                 except LabError as error:
-                    return await interaction.followup.send(str(error), ephemeral=True)
-                await interaction.followup.send(f'Vote recorded: {FORMAT_NAMES[size]}.', ephemeral=True)
+                    result, reply = 'rejected', str(error)
+                else:
+                    result = 'recorded' if vote['vote_recorded'] else 'already-current'
+                    reply = _vote_receipt(vote,size)
+                if ack_expired:
+                    report_unavailable('ack',10062,result)
+                    return
+                try:
+                    await interaction.followup.send(reply, ephemeral=True)
+                except discord.HTTPException as error:
+                    if error.code not in (10015, 10062, 50027):
+                        raise
+                    report_unavailable('confirmation',error.code,result)
             return on_vote
 
         for size, label in FORMAT_NAMES.items():
@@ -186,7 +224,7 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
         vote_command = 'v2mogi vote' if table_command == 'v2table' else 'vote'
         text = (f"**The mogi is full.** {names}\n"
                 f"Vote for a format before <t:{state['vote_deadline']}:t>. "
-                f"Only the 12 queued players can vote. Use the buttons or `/{vote_command}`.")
+                f"Only the 12 queued players can vote. If a button fails, use `/{vote_command}`.")
         options = {}
         if state['vote_deadline'] > time.time():
             options['view'] = VoteButtons(queues, guild_id, state, restricted)
@@ -547,9 +585,9 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
     @group.command(name='vote', description='Vote for the format once 12 players are queued')
     async def vote_command(ctx: discord.ApplicationContext,
                            format_size: discord.Option(int, '1=FFA, 2=2v2, 3=3v3, 4=4v4', choices=[1,2,3,4])):
-        state = await execute(ctx, queues.vote, ctx.author.id, format_size)
+        state = await execute(ctx, queues.vote, ctx.author.id, format_size, interaction_id=ctx.interaction.id)
         if state is not None:
-            await send(ctx, f'Vote recorded: {FORMAT_NAMES[format_size]}.')
+            await send(ctx, _vote_receipt(state,format_size))
 
     @group.command(name='teams', description='Show finalized teams and the Reporter score template')
     async def teams_command(ctx: discord.ApplicationContext):

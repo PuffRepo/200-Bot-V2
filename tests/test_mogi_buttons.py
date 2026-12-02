@@ -1,5 +1,6 @@
 """Exercise queue and vote buttons using real Pycord components and fake Discord I/O."""
 
+from datetime import datetime, timezone
 import importlib.util
 from types import SimpleNamespace
 import time
@@ -27,7 +28,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
             join=Mock(return_value=self.joined_mogi),
             drop=Mock(return_value={**self.open_mogi, 'dropped':self.joined_mogi['players'][0]}),
             lineup=Mock(return_value=self.joined_mogi),
-            vote=Mock(),
+            vote=Mock(return_value={'vote_recorded':True}),
         )
         self.channel = SimpleNamespace(id=200, send=AsyncMock())
         self.actor = SimpleNamespace(id=101, restricted=False)
@@ -44,6 +45,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
 
     def make_interaction(self, *, guild_id=100, channel_id=200, user=None):
         return SimpleNamespace(
+            id=1200000000000000001, created_at=datetime.now(timezone.utc),
             guild_id=guild_id, channel_id=channel_id, user=self.actor if user is None else user,
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()), delete_original_response=AsyncMock(),
@@ -75,8 +77,9 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(format=label):
                 interaction = self.make_interaction()
                 await by_label[label].callback(interaction)
-                self.queues.vote.assert_called_with(200, self.actor.id, size, queue_id=11, vote_round=4)
-                interaction.response.defer.assert_awaited_once_with(ephemeral=True, invisible=False)
+                self.queues.vote.assert_called_with(200, self.actor.id, size, queue_id=11, vote_round=4,
+                                                    interaction_id=interaction.id)
+                interaction.response.defer.assert_awaited_once_with()
                 interaction.followup.send.assert_awaited_once_with(f'Vote recorded: {label}.', ephemeral=True)
         self.assertEqual(self.queues.vote.call_count, 4)
 
@@ -92,6 +95,62 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
             interaction.response.defer.assert_not_awaited()
         self.queues.vote.assert_not_called()
+
+    def discord_not_found(self, code):
+        import discord
+
+        return discord.NotFound(SimpleNamespace(status=404, reason='Not Found'), {'code':code, 'message':'Unknown'})
+
+    async def test_expired_ack_still_processes_valid_click_once_without_reusing_token(self):
+        button = self.vote_view().children[1]
+        interaction = self.make_interaction()
+        interaction.response.defer.side_effect = self.discord_not_found(10062)
+        with patch('builtins.print') as log:
+            await button.callback(interaction)
+        self.queues.vote.assert_called_once_with(200, self.actor.id, 2, queue_id=11, vote_round=4,
+                                                 interaction_id=interaction.id)
+        interaction.response.defer.assert_awaited_once()
+        interaction.followup.send.assert_not_awaited()
+        self.assertIn('ack unavailable (10062)',log.call_args.args[0])
+        self.assertIn('age_ms=',log.call_args.args[0])
+        self.assertIn('vote=recorded',log.call_args.args[0])
+
+    async def test_expired_ack_does_not_bypass_round_validation_or_authorization(self):
+        button = self.vote_view().children[1]
+        interaction = self.make_interaction()
+        interaction.response.defer.side_effect = self.discord_not_found(10062)
+        self.queues.vote.side_effect = LabError('This format vote is no longer open.')
+        with patch('builtins.print') as log:
+            await button.callback(interaction)
+        interaction.followup.send.assert_not_awaited()
+        self.assertIn('vote=rejected',log.call_args.args[0])
+        self.queues.vote.reset_mock()
+
+        blocked = self.make_interaction(user=SimpleNamespace(id=101, restricted=True))
+        blocked.response.send_message.side_effect = self.discord_not_found(10062)
+        with patch('builtins.print'):
+            await button.callback(blocked)
+        self.queues.vote.assert_not_called()
+        blocked.followup.send.assert_not_awaited()
+
+    async def test_lost_confirmation_does_not_repeat_a_vote(self):
+        button = self.vote_view().children[0]
+        interaction = self.make_interaction()
+        interaction.followup.send.side_effect = self.discord_not_found(10015)
+        with patch('builtins.print') as log:
+            await button.callback(interaction)
+        self.queues.vote.assert_called_once()
+        self.assertIn('confirmation unavailable (10015)', log.call_args.args[0])
+        self.assertIn('vote=recorded', log.call_args.args[0])
+
+    async def test_slash_vote_supplies_the_same_ordering_key_as_buttons(self):
+        self.queues.vote.return_value={'vote_recorded':False}
+        await self.aliases['vote'](self.ctx, 2)
+        self.queues.vote.assert_called_once_with(200, self.actor.id, 2, interaction_id=self.ctx.interaction.id)
+        self.ctx.followup.send.assert_awaited_once()
+        reply = self.ctx.followup.send.await_args
+        self.assertEqual(reply.args[0], 'Your latest vote is already recorded.')
+        self.assertTrue(reply.kwargs['ephemeral'])
 
     async def start_view(self):
         await self.aliases['start'](self.ctx)
