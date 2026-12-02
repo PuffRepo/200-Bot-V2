@@ -63,7 +63,11 @@ class MogiDropCooldownTest(unittest.TestCase):
         result = self.queues.remove(10,1)
         self.assertEqual(result['dropped'],{'user_id':1,'name':'Canonical'})
         self.assertEqual(self.queues.join(11,1)['players'][0]['user_id'],1)
-        self.now += 300
+        self.now += 1500
+        [(kind,notice)] = self.queues.finalize_due([10,11])
+        self.assertEqual(kind,'reminder')
+        self.queues.mark_delivered(notice,kind,message_id=500)
+        self.now += 301  # Reminder timestamps round up to grant the full grace period.
         self.queues.finalize_due([10,11])
         self.assertEqual(self.queues.join(10,1)['players'][0]['user_id'],1)
 

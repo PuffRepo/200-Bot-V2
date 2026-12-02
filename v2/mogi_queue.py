@@ -16,12 +16,19 @@ DROP_DELAY_SECONDS = 15
 REJOIN_DELAY_SECONDS = 15
 FORMATS = (1, 2, 3, 4)
 VOTE_SECONDS = 60
-WAIT_SECONDS = 5 * 60
-INACTIVITY_REMINDER_SECONDS = 60
+WARN_AFTER_SECONDS = 25 * 60
+WARNING_GRACE_SECONDS = 5 * 60
+WAIT_SECONDS = WARN_AFTER_SECONDS + WARNING_GRACE_SECONDS
 THRESHOLD_COUNTS = (6, 11)
 STALE_FULL_SECONDS = 120 * 60
 RECRUIT_COOLDOWN_SECONDS = 5 * 60
 PLAYER_END_SECONDS = 40 * 60
+
+# A seat is eligible for idle removal only after a sent warning for its
+# current activity timestamp. Callers provide the cutoff for the sent time.
+_EXPIRED_WAIT = '''EXISTS (SELECT 1 FROM mogi_inactivity_reminders r
+                          WHERE r.queue_id=m.queue_id AND r.user_id=m.user_id
+                            AND r.touched_at=m.touched_at AND r.sent_at<=?)'''
 
 
 class MogiQueues:
@@ -84,6 +91,7 @@ class MogiQueues:
                     ON mogi_inactive_removals(queue_id) WHERE delivered=0;
                 CREATE TABLE IF NOT EXISTS mogi_inactivity_reminders (
                     queue_id INTEGER NOT NULL, user_id INTEGER NOT NULL, touched_at INTEGER NOT NULL,
+                    sent_at INTEGER,
                     PRIMARY KEY(queue_id,user_id), FOREIGN KEY(queue_id,user_id)
                         REFERENCES mogi_players(queue_id,user_id) ON DELETE CASCADE
                 );
@@ -106,6 +114,9 @@ class MogiQueues:
                 db.execute('ALTER TABLE mogi_queues ADD COLUMN team_ratings TEXT')
             if 'interaction_id' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_votes)')}:
                 db.execute('ALTER TABLE mogi_votes ADD COLUMN interaction_id INTEGER')
+            if 'sent_at' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_inactivity_reminders)')}:
+                # Old acknowledgements don't prove when a warning was posted.
+                db.execute('ALTER TABLE mogi_inactivity_reminders ADD COLUMN sent_at INTEGER')
             columns={r['name'] for r in db.execute('PRAGMA table_info(mogi_players)')}
             if 'drop_after' not in columns:
                 db.execute('ALTER TABLE mogi_players ADD COLUMN drop_after REAL NOT NULL DEFAULT 0')
@@ -354,9 +365,10 @@ class MogiQueues:
             q = self._queue(db,channel_id,allow_missing=True)
             if q is None or q['state']!='open':
                 return False
-            changed = db.execute("""UPDATE mogi_players SET touched_at=?
-                                    WHERE queue_id=? AND user_id=? AND touched_at<? AND touched_at>?""",
-                                 (posted,q['id'],user_id,posted,posted-WAIT_SECONDS)).rowcount
+            changed = db.execute(f"""UPDATE mogi_players AS m SET touched_at=?
+                                     WHERE m.queue_id=? AND m.user_id=? AND m.touched_at<?
+                                       AND NOT {_EXPIRED_WAIT}""",
+                                 (posted,q['id'],user_id,posted,posted-WARNING_GRACE_SECONDS)).rowcount
             if changed:
                 db.execute('UPDATE mogi_queues SET activity=MAX(activity,?) WHERE id=?',(posted,q['id']))
             return bool(changed)
@@ -500,11 +512,11 @@ class MogiQueues:
     def _expire_entries(db, queue_id, now):
         # A slash command can expire a seat before the maintenance worker gets there.
         # Record the notice in the same transaction so it survives either path.
-        cutoff = now-WAIT_SECONDS
-        db.execute('''INSERT INTO mogi_inactive_removals(queue_id,user_id)
-                   SELECT queue_id,user_id FROM mogi_players
-                   WHERE queue_id=? AND touched_at<=? ORDER BY position''', (queue_id,cutoff))
-        db.execute('DELETE FROM mogi_players WHERE queue_id=? AND touched_at<=?',
+        cutoff = now-WARNING_GRACE_SECONDS
+        db.execute(f'''INSERT INTO mogi_inactive_removals(queue_id,user_id)
+                    SELECT m.queue_id,m.user_id FROM mogi_players m
+                    WHERE m.queue_id=? AND {_EXPIRED_WAIT} ORDER BY m.position''', (queue_id,cutoff))
+        db.execute(f'DELETE FROM mogi_players AS m WHERE m.queue_id=? AND {_EXPIRED_WAIT}',
                    (queue_id,cutoff))
 
     def _close_inactive(self, db, q, now):
@@ -520,18 +532,17 @@ class MogiQueues:
             q = self._queue(db,state['channel_id'],allow_missing=True)
             if q is None or q['id']!=state['id'] or q['state']!='open':
                 return False
-            count = db.execute('SELECT COUNT(*) FROM mogi_players WHERE queue_id=? AND touched_at>?',
-                               (q['id'],int(self.clock())-WAIT_SECONDS)).fetchone()[0]
+            count = db.execute(f'SELECT COUNT(*) FROM mogi_players m WHERE m.queue_id=? AND NOT {_EXPIRED_WAIT}',
+                               (q['id'],int(self.clock())-WARNING_GRACE_SECONDS)).fetchone()[0]
             return count==STARTERS-state['needed']
 
     def _due_reminders(self, db, queue_id, now, user_id=None):
-        cutoff = now-WAIT_SECONDS
         return db.execute('''SELECT m.user_id,m.touched_at FROM mogi_players m
                              LEFT JOIN mogi_inactivity_reminders r
                                ON r.queue_id=m.queue_id AND r.user_id=m.user_id AND r.touched_at=m.touched_at
-                             WHERE m.queue_id=? AND m.touched_at>? AND m.touched_at<=?
-                               AND r.user_id IS NULL AND (? IS NULL OR m.user_id=?) ORDER BY m.position''',
-                          (queue_id,cutoff,cutoff+INACTIVITY_REMINDER_SECONDS,user_id,user_id))
+                             WHERE m.queue_id=? AND m.touched_at<=? AND r.sent_at IS NULL
+                               AND (? IS NULL OR m.user_id=?) ORDER BY m.position''',
+                          (queue_id,now-WARN_AFTER_SECONDS,user_id,user_id))
 
     def reminder_current(self, state):
         """A player's chat or a full queue can supersede a pending reminder."""
@@ -547,10 +558,11 @@ class MogiQueues:
         # A new /can can take a spot before the removal post goes out.
         # Keep the removal notice accurate about which spot was lost.
         with self.store.connect() as db:
-            row = db.execute('''SELECT 1 FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
-                                WHERE q.season=? AND q.channel_id=? AND p.user_id=?
-                                  AND (q.state='full' OR (q.state='open' AND p.touched_at>?))''',
-                             (self._season(db),state['channel_id'],state['user_id'],int(self.clock())-WAIT_SECONDS)).fetchone()
+            row = db.execute(f'''SELECT 1 FROM mogi_players m JOIN mogi_queues q ON q.id=m.queue_id
+                                 WHERE q.season=? AND q.channel_id=? AND m.user_id=?
+                                   AND (q.state='full' OR (q.state='open' AND NOT {_EXPIRED_WAIT}))''',
+                             (self._season(db),state['channel_id'],state['user_id'],
+                              int(self.clock())-WARNING_GRACE_SECONDS)).fetchone()
             return row is not None
 
     def finalize_due(self, channel_ids):
@@ -572,8 +584,7 @@ class MogiQueues:
                     self._expire_entries(db,q['id'],now)
                     if not self._close_inactive(db,q,now):
                         for row in self._due_reminders(db,q['id'],now):
-                            pending.append(('reminder', {**dict(row),'id':q['id'],'channel_id':q['channel_id'],
-                                                        'idle_deadline':row['touched_at']+WAIT_SECONDS}))
+                            pending.append(('reminder', {**dict(row),'id':q['id'],'channel_id':q['channel_id']}))
                         count = len(self._ordered(db,q['id']))
                         needed = STARTERS-count
                         if count in THRESHOLD_COUNTS and db.execute(
@@ -620,7 +631,9 @@ class MogiQueues:
                     pending.append(('teams',self._state(db,q['id'])))
             return pending
 
-    def mark_delivered(self, state, kind):
+    def mark_delivered(self, state, kind, *, message_id=None):
+        if kind=='reminder' and (type(message_id) is not int or message_id<=0):
+            return  # A skipped or failed send must not start the grace period.
         with self._transaction() as (db, now):
             if kind=='threshold':
                 db.execute('UPDATE mogi_thresholds SET delivered=1 WHERE queue_id=? AND needed=?',
@@ -628,11 +641,17 @@ class MogiQueues:
             elif kind=='inactive':
                 db.execute('UPDATE mogi_inactive_removals SET delivered=1 WHERE id=?', (state['removal_id'],))
             elif kind=='reminder':
-                db.execute('''INSERT INTO mogi_inactivity_reminders(queue_id,user_id,touched_at)
-                              SELECT queue_id,user_id,touched_at FROM mogi_players
-                              WHERE queue_id=? AND user_id=? AND touched_at=?
-                              ON CONFLICT(queue_id,user_id) DO UPDATE SET touched_at=excluded.touched_at''',
-                           (state['id'],state['user_id'],state['touched_at']))
+                db.execute('''INSERT INTO mogi_inactivity_reminders(queue_id,user_id,touched_at,sent_at)
+                              SELECT m.queue_id,m.user_id,m.touched_at,? FROM mogi_players m
+                              JOIN mogi_queues q ON q.id=m.queue_id
+                              WHERE m.queue_id=? AND m.user_id=? AND m.touched_at=? AND m.touched_at<=?
+                                AND q.state='open' AND q.season=?
+                              ON CONFLICT(queue_id,user_id) DO UPDATE SET
+                                  touched_at=excluded.touched_at,sent_at=excluded.sent_at
+                              WHERE mogi_inactivity_reminders.sent_at IS NULL
+                                 OR mogi_inactivity_reminders.touched_at!=excluded.touched_at''',
+                           (math.ceil(self.clock()),state['id'],state['user_id'],state['touched_at'],
+                            now-WARN_AFTER_SECONDS,self._season(db)))
             elif kind=='closed':
                 db.execute('UPDATE mogi_auto_closures SET delivered=1 WHERE queue_id=?',(state['id'],))
             else:

@@ -181,8 +181,8 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
         if not await asyncio.to_thread(queues.reminder_current,state):
             return 0
         player, mentions = _user_mentions([state['user_id']])
-        message = await channel.send(f"{player} Post in this channel to keep your spot in the mogi. "
-                                     f"Your spot expires <t:{state['idle_deadline']}:R>.", allowed_mentions=mentions)
+        message = await channel.send(f"{player} Post in this channel within 5 minutes to keep your spot in the mogi.",
+                                     allowed_mentions=mentions)
         return message.id
     if kind == 'inactive':
         player, mentions = _user_mentions([state['user_id']])
