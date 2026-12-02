@@ -1,5 +1,6 @@
 """Exercise the actual Mogi slash-command callbacks without Discord network calls."""
 
+from copy import deepcopy
 import importlib.util
 import json
 from types import SimpleNamespace
@@ -129,35 +130,61 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.public.assert_not_awaited()
 
     async def test_ready_teams_are_public(self):
-        self.queues.teams.return_value = {
-            **self.state, 'state': 'full', 'team_size': 1, 'teams': [[101], [102]],
-            'players': self.state['players'] + [{'user_id': 102, 'name': 'Fresh Racer', 'mmr': 5000}],
-            'team_mmr': {101: 875, 102: None}, 'unplaced_mmr': 3750,
+        state = {
+            **self.state, 'state': 'full', 'team_size': 1,
+            'teams': [[102], [101], [104], [103], [105]],
+            'players': self.state['players'] + [
+                {'user_id': 102, 'name': 'Fresh Racer', 'mmr': 5000},
+                {'user_id': 103, 'name': 'Tie Racer', 'mmr': 2000},
+                {'user_id': 104, 'name': 'Fast Racer', 'mmr': 100},
+                {'user_id': 105, 'name': 'New Racer', 'mmr': 5500},
+            ],
+            'team_mmr': {101: 875, 102: None, 103: 875, 104: 9000, 105: None},
+            'unplaced_mmr': 3750,
         }
+        original = deepcopy(state)
+        self.queues.teams.return_value = state
         await self.commands['teams'](self.ctx)
 
         self.queues.teams.assert_called_once_with(200)
         message = self.public.await_args.args[0]
-        self.assertIn('`Mogi Teams` · FFA\n`1.` Beltran900 — 875 MMR\n`2.` Fresh Racer — Unplaced', message)
+        self.assertEqual(message.splitlines()[:6], [
+            '`Mogi Teams` · FFA',
+            '`1.` Fast Racer — 9000 MMR',
+            '`2.` Beltran900 — 875 MMR',
+            '`3.` Tie Racer — 875 MMR',
+            '`4.` Fresh Racer — Unplaced',
+            '`5.` New Racer — Unplaced',
+        ])
         self.assertNotIn('placement estimate', message)
+        template = message.split('```json\n', 1)[1].removesuffix('\n```')
+        self.assertEqual(json.loads(template), [[name, 0] for name in
+                         ('Fresh Racer', 'Beltran900', 'Fast Racer', 'Tie Racer', 'New Racer')])
+        self.assertEqual(state, original)
         self.ctx.followup.send.assert_not_awaited()
 
     async def test_team_averages_use_the_draw_snapshot_without_changing_the_reporter_template(self):
         from v2.mogi_discord import _teams
 
-        names = ['Alpha', 'Beta `', 'Fresh Racer', 'Delta']
+        names = ['Alpha', 'Beta `', 'Fresh Racer', 'Delta', 'Echo', 'Foxtrot']
         state = {
-            'state': 'full', 'team_size': 2, 'teams': [[101, 102], [103, 104]],
+            'state': 'full', 'team_size': 2, 'teams': [[103, 104], [101, 102], [105, 106]],
             'players': [{'user_id': uid, 'name': name, 'mmr': 7000}
                         for uid, name in enumerate(names, start=101)],
-            'team_mmr': {101: 4000, 102: 6001, 103: None, 104: 5000},
+            'team_mmr': {101: 4000, 102: 6001, 103: None, 104: 5000, 105: 6000, 106: 4001},
             'unplaced_mmr': 3750,
         }
+        original = deepcopy(state)
         message, options = _teams(state, submission_channel_id=200)
-        self.assertIn('— 5000.5 average MMR', message)
-        self.assertIn('`2.` Fresh Racer / Delta — 4375 average MMR', message)
+        self.assertEqual(message.splitlines()[:4], [
+            '`Mogi Teams` · 2v2',
+            '`1.` Alpha / Beta \\` — 5000.5 average MMR',
+            '`2.` Echo / Foxtrot — 5000.5 average MMR',
+            '`3.` Fresh Racer / Delta — 4375 average MMR',
+        ])
         self.assertIn('Team averages count unplaced players at 3750 MMR (placement estimate).', message)
         self.assertIn('Reporter: run `/table` in <#200> with `format_size:2`.', message)
         self.assertEqual(options, {})
         template = message.split('```json\n', 1)[1].removesuffix('\n```')
-        self.assertEqual(json.loads(template), [[name, 0] for name in names])
+        self.assertEqual(json.loads(template), [[name, 0] for name in names[2:4] + names[:2] + names[4:]])
+        self.assertEqual(state, original)
