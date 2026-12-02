@@ -405,26 +405,35 @@ class MogiQueueTest(unittest.TestCase):
         self.assertNotEqual(new['id'],old['id'])
         self.assertEqual(new['hosts'],[3])
 
-    def test_idle_five_minutes_uses_only_the_waiting_players_own_tier_chat(self):
+    def test_idle_warning_uses_only_the_waiting_players_own_tier_chat(self):
         self.fill(count=2)
         self.queues.start(11,18)
-        self.now+=299
+        self.now+=1499
         self.assertFalse(self.queues.record_chat(10,18,posted_at=self.now))
         self.assertFalse(self.queues.record_chat(11,1,posted_at=self.now))
         self.assertTrue(self.queues.record_chat(10,2,posted_at=self.now))
-        [(kind,notice)]=self.queues.finalize_due([10,11])
-        self.assertEqual((kind,notice['user_id']),('reminder',1))
+        self.assertEqual(self.queues.finalize_due([10,11]),[])
         self.assertEqual(len(self.queues.lineup(10)['players']),2)
         self.queues=self.make_queue()
         self.now+=1
         self.assertFalse(self.queues.record_chat(10,2,posted_at=self.now-2))
+        [(kind,notice)]=self.queues.finalize_due([10,11])
+        self.assertEqual((kind,notice['user_id']),('reminder',1))
+        self.queues.mark_delivered(notice,kind,message_id=500)
+        self.now+=299
+        self.assertEqual(self.queues.finalize_due([10,11]),[])
+        self.now+=1
         self.assertFalse(self.queues.record_chat(10,1,posted_at=self.now))
         [(kind,notice)]=self.queues.finalize_due([10,11])
         self.assertEqual((kind,notice['user_id']),('inactive',1))
         self.queues.mark_delivered(notice,kind)
         self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
         self.assertEqual(self.queues.lineup(11)['state'],'closed')
-        self.now+=299
+        self.now+=1199
+        [(kind,notice)]=self.queues.finalize_due([10,11])
+        self.assertEqual((kind,notice['user_id']),('reminder',2))
+        self.queues.mark_delivered(notice,kind,message_id=501)
+        self.now+=300
         [(kind,notice)]=self.queues.finalize_due([10,11])
         self.assertEqual((kind,notice['user_id']),('inactive',2))
         self.assertEqual(self.queues.active([10,11]),[])
@@ -433,13 +442,13 @@ class MogiQueueTest(unittest.TestCase):
     def test_chat_expiry_does_not_remove_starters_or_standbys_from_full_room(self):
         saved=self.draw_teams(count=15)
         self.queues.mark_delivered(saved,'teams')
-        self.now+=300
+        self.now+=1800
         self.assertFalse(self.queues.record_chat(10,1,posted_at=self.now))
         self.assertEqual(self.queues.finalize_due([10]),[])
         self.assertEqual(self.queues.lineup(10)['players'],saved['players'])
         self.assertEqual(self.queues.teams(10)['teams'],saved['teams'])
 
-    def test_shorter_idle_timer_grants_existing_seats_one_upgrade_grace(self):
+    def test_upgrade_timing_migration_preserves_existing_seats_once(self):
         original=self.fill(count=2)
         with self.store.connect() as db:
             db.execute('DROP TABLE mogi_schema_changes')  # Pre-upgrade database.
@@ -447,12 +456,17 @@ class MogiQueueTest(unittest.TestCase):
         self.queues=self.make_queue()
         self.assertEqual(self.queues.finalize_due([10]),[])
         self.assertEqual(self.queues.lineup(10)['players'],original['players'])
-        self.now+=299
+        self.now+=1499
         self.queues=self.make_queue()
-        self.assertCountEqual([(kind,row['user_id']) for kind,row in self.queues.finalize_due([10])],
-                              [('reminder',1),('reminder',2)])
+        self.assertEqual(self.queues.finalize_due([10]),[])
         self.assertEqual(self.queues.lineup(10)['id'],original['id'])
         self.now+=1
+        notices=self.queues.finalize_due([10])
+        self.assertCountEqual([(kind,row['user_id']) for kind,row in notices],
+                              [('reminder',1),('reminder',2)])
+        for index,(kind,notice) in enumerate(notices):
+            self.queues.mark_delivered(notice,kind,message_id=500+index)
+        self.now+=300
         self.assertCountEqual([(kind,row['user_id']) for kind,row in self.queues.finalize_due([10])],
                               [('inactive',1),('inactive',2)])
         self.assertEqual(self.queues.active([10]),[])

@@ -993,7 +993,10 @@ async def serve_lab(token: str, runtime=None) -> int:
             try:
                 message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
                                                           restricted=restricted,table_command=command_name('v2table')),timeout=10)
-                if message_id is not None:  # 0 acknowledges a superseded notice without a post.
+                if kind=='reminder':
+                    if message_id:  # Only an actual Discord post starts the five-minute grace period.
+                        await asyncio.to_thread(queues.mark_delivered,state,kind,message_id=message_id)
+                elif message_id is not None:  # 0 acknowledges a superseded notice without a post.
                     await asyncio.to_thread(queues.mark_delivered,state,kind)
                 retries.pop(key,None)
             except Exception as error:
