@@ -941,7 +941,7 @@ async def serve_lab(token: str, runtime=None) -> int:
     if mogi_enabled:
         from v2.mogi_queue import MogiQueues
         from v2.mogi_discord import register_mogi, publish_mogi_update
-        queues=MogiQueues(store)
+        queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'])
         if production:
             selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
             names={name.strip() for name in selected.split(',')}

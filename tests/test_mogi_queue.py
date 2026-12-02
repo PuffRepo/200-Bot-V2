@@ -190,6 +190,44 @@ class MogiQueueTest(unittest.TestCase):
         self.assertEqual(after['teams'],[[14 if uid==2 else uid for uid in team] for team in before['teams']])
         self.assertEqual(self.queues.finalize_due([10])[0][0],'teams')
 
+    def test_balanced_draw_uses_current_season_mmr_and_freezes_the_display_basis(self):
+        queued=self.fill(count=13)
+        baseline=self.queues.unplaced_mmr
+        with self.store.connect() as db:
+            db.executemany('INSERT INTO season_ratings VALUES (?,?,?,0)',
+                           [(queued['season'],uid,8000 if uid<=6 else baseline) for uid in range(1,12)]
+                           + [(queued['season'],13,9500)])
+        self.now+=60
+        [(kind,saved)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'teams')
+        self.assertEqual(saved['unplaced_mmr'],baseline)
+        self.assertEqual(set(saved['team_mmr']),set(range(1,13)))
+        self.assertIsNone(saved['team_mmr'][12])
+        self.assertEqual([sum(baseline if saved['team_mmr'][uid] is None else saved['team_mmr'][uid]
+                              for uid in team) for team in saved['teams']],[8000+baseline]*6)
+
+        with self.store.connect() as db:
+            db.execute('UPDATE season_ratings SET mmr=9100 WHERE user_id=2')
+            db.execute('UPDATE season_ratings SET mmr=9600 WHERE user_id=13')
+        self.queues=self.make_queue()
+        resumed=self.queues.teams(10)
+        self.assertEqual(resumed['team_mmr'],saved['team_mmr'])
+        self.assertEqual(resumed['players'][1]['mmr'],9100)  # /list stays current.
+        substituted=self.queues.remove(10,1)
+        self.assertEqual(substituted['teams'],[[13 if uid==1 else uid for uid in team] for team in saved['teams']])
+        self.assertEqual(substituted['team_mmr'],{uid:mmr for uid,mmr in saved['team_mmr'].items() if uid!=1}|{13:9600})
+
+    def test_rating_snapshot_upgrade_preserves_an_existing_draw(self):
+        original=self.draw_teams()
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE mogi_queues DROP COLUMN team_ratings')
+            db.execute('INSERT INTO season_ratings VALUES (?,?,?,0)',(original['season'],1,7832))
+        self.queues=self.make_queue()
+        state=self.queues.teams(10)
+        self.assertEqual(state['teams'],original['teams'])
+        self.assertIsNone(state['team_mmr'])
+        self.assertEqual(state['players'][0]['mmr'],7832)
+
     def test_starter_departure_without_sub_reopens_and_rebuilds_vote(self):
         self.fill()
         self.now+=15

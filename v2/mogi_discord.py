@@ -41,13 +41,29 @@ def _lineup(state):
 
 def _teams(state, submission_channel_id, table_command='table'):
     players = {row['user_id']: row for row in state['players']}
+    snapshot = state.get('team_mmr') or {}
     size = state['team_size']
+    placement_mmr = state.get('unplaced_mmr')
     lines = [f"`Mogi Teams` · {FORMAT_NAMES[size]}"]
     scores = []
+    uses_placement_estimate = False
     for index, team in enumerate(state['teams'], 1):
         names = [players[uid]['name'] for uid in team]
-        lines.append(f"`{index}.` "+' / '.join(_safe(name) for name in names))
+        ratings = [snapshot.get(uid, players[uid].get('mmr')) for uid in team]
+        if size == 1:
+            rating = ratings[0]
+            label = f'{rating} MMR' if rating is not None else 'Unplaced'
+        elif None in ratings and placement_mmr is None:
+            label = 'Average MMR unavailable'
+        else:
+            uses_placement_estimate |= None in ratings
+            average = sum(placement_mmr if rating is None else rating for rating in ratings) / len(ratings)
+            display_average = f'{average:.2f}'.rstrip('0').rstrip('.')
+            label = f'{display_average} average MMR'
+        lines.append(f"`{index}.` "+' / '.join(_safe(name) for name in names)+f' — {label}')
         scores.extend((name, 0) for name in names)
+    if uses_placement_estimate:
+        lines.append(f'Team averages count unplaced players at {placement_mmr} MMR (placement estimate).')
     if state.get('state') == 'playing':
         lines.append('This room is still racing. Use the saved roster to report its results.')
     elif state.get('state') == 'closed':

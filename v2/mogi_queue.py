@@ -5,7 +5,10 @@ import math
 import random
 import time
 
+from v2.lab_ratings import POLICY_PATH
 from v2.lab_store import LabError
+from v2.mogi_balance import balanced_teams
+from v2.season_policy import load_policy
 
 STARTERS = 12
 CAPACITY = 15
@@ -22,10 +25,11 @@ PLAYER_END_SECONDS = 40 * 60
 
 
 class MogiQueues:
-    def __init__(self, store, *, clock=time.time, shuffle=None):
+    def __init__(self, store, *, clock=time.time, shuffle=None, unplaced_mmr=None):
         self.store = store
         self.clock = clock
         self.shuffle = shuffle or random.SystemRandom().shuffle
+        self.unplaced_mmr = load_policy(POLICY_PATH)['unplaced_mmr'] if unplaced_mmr is None else unplaced_mmr
         with store.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS mogi_queues (
@@ -37,7 +41,7 @@ class MogiQueues:
                     full_at INTEGER, vote_deadline INTEGER,
                     vote_round INTEGER NOT NULL DEFAULT 0,
                     full_sent INTEGER NOT NULL DEFAULT 0,
-                    team_size INTEGER, teams TEXT,
+                    team_size INTEGER, teams TEXT, team_ratings TEXT,
                     team_revision INTEGER NOT NULL DEFAULT 0,
                     teams_sent INTEGER NOT NULL DEFAULT 0,
                     last_notify INTEGER, close_reason TEXT
@@ -97,6 +101,8 @@ class MogiQueues:
             """)
             # Preserve existing waiting entries when deploying over an earlier queue schema.
             db.execute('BEGIN IMMEDIATE')
+            if 'team_ratings' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_queues)')}:
+                db.execute('ALTER TABLE mogi_queues ADD COLUMN team_ratings TEXT')
             columns={r['name'] for r in db.execute('PRAGMA table_info(mogi_players)')}
             if 'drop_after' not in columns:
                 db.execute('ALTER TABLE mogi_players ADD COLUMN drop_after REAL NOT NULL DEFAULT 0')
@@ -151,6 +157,10 @@ class MogiQueues:
         """, (queue['season'],queue_id))]
         queue['hosts'] = [p['user_id'] for p in queue['players'] if p.pop('host_volunteer')]
         queue['teams'] = json.loads(queue['teams']) if queue['teams'] else None
+        snapshot = queue.pop('team_ratings')
+        stored = json.loads(snapshot) if snapshot is not None else None
+        queue['team_mmr'] = {int(uid):mmr for uid,mmr in stored['mmr'].items()} if stored is not None else None
+        queue['unplaced_mmr'] = stored['unplaced_mmr'] if stored is not None else self.unplaced_mmr
         queue['vote_counts'] = dict.fromkeys(FORMATS, 0)
         queue['vote_counts'].update(dict(db.execute(
             'SELECT format_size,count(*) FROM mogi_votes WHERE queue_id=? GROUP BY format_size',
@@ -184,7 +194,7 @@ class MogiQueues:
     def _start_vote(db, queue_id, now):
         db.execute('DELETE FROM mogi_votes WHERE queue_id=?', (queue_id,))
         db.execute("""UPDATE mogi_queues SET state='full',full_at=?,vote_deadline=?,vote_round=vote_round+1,
-                      team_size=NULL,teams=NULL,activity=? WHERE id=?""",
+                      team_size=NULL,teams=NULL,team_ratings=NULL,activity=? WHERE id=?""",
                    (now,now+VOTE_SECONDS,now,queue_id))
 
     def join(self, channel_id, user_id, *, expected_queue_id=None, can_host=False):
@@ -308,8 +318,16 @@ class MogiQueues:
                            (ordered[roster.index(user_id)]['position'],q['id'],promoted))
                 if q['teams']:
                     teams = [[promoted if uid==user_id else uid for uid in team] for team in json.loads(q['teams'])]
-                    db.execute('UPDATE mogi_queues SET teams=?,team_revision=team_revision+1 WHERE id=?',
-                               (json.dumps(teams),q['id']))
+                    snapshot = q['team_ratings']
+                    if snapshot is not None:
+                        stored = json.loads(snapshot)
+                        rating = db.execute('SELECT mmr FROM season_ratings WHERE season=? AND user_id=?',
+                                            (q['season'],promoted)).fetchone()
+                        del stored['mmr'][str(user_id)]
+                        stored['mmr'][str(promoted)] = rating['mmr'] if rating else None
+                        snapshot = json.dumps(stored)
+                    db.execute('UPDATE mogi_queues SET teams=?,team_ratings=?,team_revision=team_revision+1 WHERE id=?',
+                               (json.dumps(teams),snapshot,q['id']))
                     teams_changed = True
                 else:
                     self._start_vote(db,q['id'],now)
@@ -317,7 +335,7 @@ class MogiQueues:
             else:
                 db.execute('DELETE FROM mogi_votes WHERE queue_id=?',(q['id'],))
                 db.execute("""UPDATE mogi_queues SET state='open',full_at=NULL,vote_deadline=NULL,
-                              team_size=NULL,teams=NULL WHERE id=?""",(q['id'],))
+                              team_size=NULL,teams=NULL,team_ratings=NULL WHERE id=?""",(q['id'],))
                 db.execute('UPDATE mogi_players SET touched_at=? WHERE queue_id=?',(now,q['id']))
                 reopened = True
         return self._state(db,q['id'],promoted=promoted,reopened=reopened,full_now=full_now,
@@ -553,15 +571,19 @@ class MogiQueues:
                         ).fetchone():
                             pending.append(('threshold',self._state(db,q['id'],needed=needed)))
                 elif q['vote_deadline'] is not None and now>=q['vote_deadline']:
-                    roster = [r['user_id'] for r in self._ordered(db,q['id'])[:STARTERS]]
-                    counts = self._state(db,q['id'])['vote_counts']
+                    state = self._state(db,q['id'])
+                    mmrs = {p['user_id']:p['mmr'] for p in state['players'][:STARTERS]}
+                    roster = list(mmrs)
+                    counts = state['vote_counts']
                     tied = [size for size in FORMATS if counts[size]==max(counts.values())]
                     winner = q['format_size'] if q['format_size'] in tied else tied[0]
                     self.shuffle(roster)
-                    teams = [roster[i:i+winner] for i in range(0,STARTERS,winner)]
-                    db.execute("""UPDATE mogi_queues SET vote_deadline=NULL,team_size=?,teams=?,
+                    effective = {uid:self.unplaced_mmr if mmr is None else mmr for uid,mmr in mmrs.items()}
+                    teams = balanced_teams(roster,winner,effective)
+                    snapshot = {'unplaced_mmr':self.unplaced_mmr,'mmr':mmrs}
+                    db.execute("""UPDATE mogi_queues SET vote_deadline=NULL,team_size=?,teams=?,team_ratings=?,
                                   team_revision=team_revision+1 WHERE id=?""",
-                               (winner,json.dumps(teams),q['id']))
+                               (winner,json.dumps(teams),json.dumps(snapshot),q['id']))
             old_rooms=db.execute("""SELECT q.id FROM mogi_room_handoffs h
                                     JOIN mogi_queues q ON q.id=h.queue_id WHERE q.season=?
                                     AND q.full_at<=? AND h.finished_at IS NULL""",

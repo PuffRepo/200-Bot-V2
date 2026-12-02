@@ -1,6 +1,7 @@
 """Exercise the actual Mogi slash-command callbacks without Discord network calls."""
 
 import importlib.util
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -129,10 +130,34 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_teams_are_public(self):
         self.queues.teams.return_value = {
-            **self.state, 'state': 'full', 'team_size': 1, 'teams': [[101]],
+            **self.state, 'state': 'full', 'team_size': 1, 'teams': [[101], [102]],
+            'players': self.state['players'] + [{'user_id': 102, 'name': 'Fresh Racer', 'mmr': 5000}],
+            'team_mmr': {101: 875, 102: None}, 'unplaced_mmr': 3750,
         }
         await self.commands['teams'](self.ctx)
 
         self.queues.teams.assert_called_once_with(200)
-        self.assertIn('`Mogi Teams` · FFA\n`1.` Beltran900', self.public.await_args.args[0])
+        message = self.public.await_args.args[0]
+        self.assertIn('`Mogi Teams` · FFA\n`1.` Beltran900 — 875 MMR\n`2.` Fresh Racer — Unplaced', message)
+        self.assertNotIn('placement estimate', message)
         self.ctx.followup.send.assert_not_awaited()
+
+    async def test_team_averages_use_the_draw_snapshot_without_changing_the_reporter_template(self):
+        from v2.mogi_discord import _teams
+
+        names = ['Alpha', 'Beta `', 'Fresh Racer', 'Delta']
+        state = {
+            'state': 'full', 'team_size': 2, 'teams': [[101, 102], [103, 104]],
+            'players': [{'user_id': uid, 'name': name, 'mmr': 7000}
+                        for uid, name in enumerate(names, start=101)],
+            'team_mmr': {101: 4000, 102: 6001, 103: None, 104: 5000},
+            'unplaced_mmr': 3750,
+        }
+        message, options = _teams(state, submission_channel_id=200)
+        self.assertIn('— 5000.5 average MMR', message)
+        self.assertIn('`2.` Fresh Racer / Delta — 4375 average MMR', message)
+        self.assertIn('Team averages count unplaced players at 3750 MMR (placement estimate).', message)
+        self.assertIn('Reporter: run `/table` in <#200> with `format_size:2`.', message)
+        self.assertEqual(options, {})
+        template = message.split('```json\n', 1)[1].removesuffix('\n```')
+        self.assertEqual(json.loads(template), [[name, 0] for name in names])
