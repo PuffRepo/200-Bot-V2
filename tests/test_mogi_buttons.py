@@ -40,7 +40,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
         self.routes = {200: {'tier': 'tier-all', 'submission_channel_id': 200}}
         commands = register_mogi(self.bot, self.queues, 100, self.routes,
                                  lambda actor: actor.restricted, lambda _: False)
-        self.aliases = {command.name: command.callback for command in commands[1:]}
+        self.aliases = {command.name: command.callback for command in commands}
 
     def make_interaction(self, *, guild_id=100, channel_id=200, user=None):
         return SimpleNamespace(
@@ -115,9 +115,9 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
 
             await buttons['lineup'].callback(self.interaction)
             self.queues.lineup.assert_called_once_with(200, expected_queue_id=11)
-            lineup_reply = self.ctx.followup.send.await_args
-            self.assertTrue(lineup_reply.kwargs['ephemeral'])
+            lineup_reply = self.channel.send.await_args
             self.assertIn('900 MMR', lineup_reply.args[0])
+            self.assertEqual(lineup_reply.kwargs['allowed_mentions'].to_dict()['parse'], [])
 
             await buttons['drop'].callback(self.interaction)
             self.queues.drop.assert_called_once_with(200, 101, expected_queue_id=11)

@@ -18,11 +18,13 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(bot.close)
         self.state = {
             'id': 11,
+            'channel_id': 200,
             'state': 'open',
             'players': [{'user_id': 101, 'name': 'Beltran900', 'mmr': 900}],
         }
         self.queues = SimpleNamespace(join=Mock(return_value=self.state),
-                                      lineup=Mock(return_value=self.state))
+                                      lineup=Mock(return_value=self.state),
+                                      teams=Mock())
         self.original = AsyncMock()
         self.public = AsyncMock()
         self.ctx = SimpleNamespace(
@@ -34,7 +36,7 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         commands = register_mogi(bot, self.queues, 100,
                                  {200: {'tier': 'tier-all', 'submission_channel_id': 200}},
                                  lambda _: False, lambda _: False)
-        self.commands = {command.name: command.callback for command in commands[1:]}
+        self.commands = {command.name: command.callback for command in commands}
 
     async def test_can_posts_registered_name_count_and_drop_wait_in_the_channel(self):
         self.assertIs(self.commands['can'], self.commands['c'])
@@ -60,27 +62,63 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.public.await_args.kwargs['allowed_mentions'].to_dict()['parse'], [])
 
     async def test_failed_join_stays_private_and_does_not_post_to_the_channel(self):
-        self.queues.join.side_effect = LabError('No active mogi')
+        self.queues.join.side_effect = LabError('This mogi is full')
         await self.commands['c'](self.ctx)
 
         self.public.assert_not_awaited()
         self.ctx.defer.assert_awaited_once_with(ephemeral=True)
         self.ctx.followup.send.assert_awaited_once()
         args = self.ctx.followup.send.await_args
-        self.assertIn('No active mogi', args.args[0])
+        self.assertIn('This mogi is full', args.args[0])
         self.assertTrue(args.kwargs['ephemeral'])
+
+    async def test_first_can_and_canhost_announce_the_new_queue_with_buttons(self):
+        self.state['auto_started'] = True
+        for name, kwargs in (('can', {}), ('canhost', {'can_host': True})):
+            with self.subTest(command=name):
+                self.queues.join.reset_mock()
+                await self.commands[name](self.ctx)
+
+                self.queues.join.assert_called_once_with(200, 101, **kwargs)
+                notice = self.public.await_args
+                self.assertIn('Beltran900 has joined the mogi', notice.args[0])
+                view = notice.kwargs['view']
+                self.addCleanup(view.stop)
+                self.assertEqual({button.label for button in view.children},
+                                 {'Can', 'Can Host', 'Drop', 'Lineup'})
 
     async def test_list_labels_mmr_and_does_not_treat_unplaced_as_a_rating(self):
         self.state['players'].append({'user_id': 102, 'name': 'Fresh Racer', 'mmr': None})
         self.assertIs(self.commands['list'], self.commands['l'])
-        self.assertIs(self.commands['list'], self.commands['mmrlu'])
         await self.commands['l'](self.ctx)
 
         self.queues.lineup.assert_called_once_with(200)
-        message = self.ctx.followup.send.await_args.args[0]
+        message = self.public.await_args.args[0]
         self.assertIn('Beltran900 — 900 MMR', message)
         self.assertIn('Fresh Racer — Unplaced', message)
         self.assertNotIn('Unplaced MMR', message)
         self.assertNotIn('#11', message)
+        self.assertEqual(self.public.await_args.kwargs['allowed_mentions'].to_dict()['parse'], [])
+        self.ctx.followup.send.assert_not_awaited()
+
+    async def test_missing_lineup_and_unready_teams_stay_private(self):
+        self.queues.lineup.side_effect = LabError('No active mogi')
+        await self.commands['list'](self.ctx)
+        self.assertIn('No active mogi', self.ctx.followup.send.await_args.args[0])
+        self.assertTrue(self.ctx.followup.send.await_args.kwargs['ephemeral'])
+        self.queues.teams.return_value = {'teams': []}
+        await self.commands['teams'](self.ctx)
+        self.assertIn('format vote closes', self.ctx.followup.send.await_args.args[0])
         self.assertTrue(self.ctx.followup.send.await_args.kwargs['ephemeral'])
         self.public.assert_not_awaited()
+
+    async def test_ready_teams_are_public(self):
+        self.queues.teams.return_value = {
+            **self.state, 'state': 'full', 'team_size': 1, 'teams': [[101]],
+        }
+        await self.commands['teams'](self.ctx)
+
+        self.queues.teams.assert_called_once_with(200)
+        self.assertIn('Mogi teams · FFA', self.public.await_args.args[0])
+        self.assertIn('Beltran900', self.public.await_args.args[0])
+        self.ctx.followup.send.assert_not_awaited()

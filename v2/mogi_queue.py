@@ -12,9 +12,8 @@ CAPACITY = 15
 DROP_DELAY_SECONDS = 15
 FORMATS = (1, 2, 3, 4)
 VOTE_SECONDS = 60
-WARN_AFTER_SECONDS = 25 * 60
-WARNING_GRACE_SECONDS = 5 * 60
-WAIT_SECONDS = WARN_AFTER_SECONDS + WARNING_GRACE_SECONDS
+WAIT_SECONDS = 5 * 60
+THRESHOLD_COUNTS = (6, 11)
 STALE_FULL_SECONDS = 120 * 60
 RECRUIT_COOLDOWN_SECONDS = 5 * 60
 PLAYER_END_SECONDS = 40 * 60
@@ -69,15 +68,29 @@ class MogiQueues:
                     queue_id INTEGER PRIMARY KEY REFERENCES mogi_queues(id),
                     was_playing INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS mogi_thresholds (
+                    queue_id INTEGER NOT NULL REFERENCES mogi_queues(id),
+                    needed INTEGER NOT NULL CHECK(needed IN (6,1)),
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(queue_id,needed)
+                );
+                CREATE TABLE IF NOT EXISTS mogi_schema_changes (name TEXT PRIMARY KEY);
+
             """)
             # Preserve existing waiting entries when deploying over an earlier queue schema.
+            db.execute('BEGIN IMMEDIATE')
             columns={r['name'] for r in db.execute('PRAGMA table_info(mogi_players)')}
-            if 'warned_at' not in columns:
-                db.execute('ALTER TABLE mogi_players ADD COLUMN warned_at INTEGER')
             if 'drop_after' not in columns:
                 db.execute('ALTER TABLE mogi_players ADD COLUMN drop_after REAL NOT NULL DEFAULT 0')
             if 'host_volunteer' not in columns:
                 db.execute('ALTER TABLE mogi_players ADD COLUMN host_volunteer INTEGER NOT NULL DEFAULT 0')
+            # On the first upgrade only, do not apply the shorter timer retroactively.
+            if db.execute("INSERT OR IGNORE INTO mogi_schema_changes VALUES ('five-minute-chat')").rowcount:
+                now = int(self.clock())
+                db.execute("""UPDATE mogi_players SET touched_at=MAX(touched_at,?)
+                    WHERE queue_id IN (SELECT id FROM mogi_queues WHERE state='open')
+                    """,(now,))
+                db.execute("UPDATE mogi_queues SET activity=MAX(activity,?) WHERE state='open'",(now,))
 
     @contextmanager
     def _transaction(self):
@@ -89,15 +102,15 @@ class MogiQueues:
     def _season(db):
         return db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
 
-    def _queue(self, db, channel, *, active=True, expected_queue_id=None):
+    def _queue(self, db, channel, *, active=True, expected_queue_id=None, allow_missing=False):
         sql = 'SELECT * FROM mogi_queues WHERE season=? AND channel_id=?'
         if active:
             sql += " AND state!='closed'"
         row = db.execute(sql+' ORDER BY id DESC LIMIT 1', (self._season(db), channel)).fetchone()
         if expected_queue_id is not None and (row is None or row['id']!=expected_queue_id or row['state']=='closed'):
             raise LabError('These buttons are for an older mogi. Use the current queue post or a slash command.')
-        if row is None:
-            raise LabError('No active mogi in this channel. Use /mogi start to open one.')
+        if row is None and not allow_missing:
+            raise LabError('No active mogi in this channel. Use /can to open one and take a spot.')
         return row
 
     @staticmethod
@@ -145,7 +158,7 @@ class MogiQueues:
             season = self._season(db)
             if db.execute("SELECT 1 FROM mogi_queues WHERE season=? AND channel_id=? AND state!='closed'",
                           (season,channel_id)).fetchone():
-                raise LabError('This channel already has an active mogi. Use /mogi lineup.')
+                raise LabError('This channel already has an active mogi. Check the lineup with /list.')
             queue_id = self._new_queue(db,season,channel_id,user_id,now,format_size)
             return self._state(db,queue_id)
 
@@ -159,44 +172,56 @@ class MogiQueues:
     def join(self, channel_id, user_id, *, expected_queue_id=None, can_host=False):
         with self._transaction() as (db, now):
             self._registered(db,user_id)
-            q = self._queue(db,channel_id,expected_queue_id=expected_queue_id)
-            if q['state']=='open':
+            season = self._season(db)
+            q = self._queue(db,channel_id,expected_queue_id=expected_queue_id,allow_missing=True)
+            if q is not None and q['state']=='open':
                 self._expire_entries(db,q['id'],now)
-            seat = db.execute('SELECT host_volunteer FROM mogi_players WHERE queue_id=? AND user_id=?',
-                              (q['id'],user_id)).fetchone()
-            if can_host and seat:
-                if seat['host_volunteer']:
-                    raise LabError('You already volunteered to host this mogi.')
-                db.execute('UPDATE mogi_players SET host_volunteer=1 WHERE queue_id=? AND user_id=?',(q['id'],user_id))
-                return self._state(db,q['id'],host_changed=True)
+                if self._close_inactive(db,q,now):
+                    if expected_queue_id is not None:
+                        raise LabError('This queue expired. Use /can to start a new one.')
+                    q = None
+            if can_host and q is not None:
+                seat = db.execute('SELECT host_volunteer FROM mogi_players WHERE queue_id=? AND user_id=?',
+                                  (q['id'],user_id)).fetchone()
+                if seat:
+                    if seat['host_volunteer']:
+                        raise LabError('You already volunteered to host this mogi.')
+                    db.execute('UPDATE mogi_players SET host_volunteer=1 WHERE queue_id=? AND user_id=?',(q['id'],user_id))
+                    return self._state(db,q['id'],host_changed=True)
             waiting = db.execute("""SELECT p.queue_id FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
                                 WHERE p.user_id=? AND q.season=? AND q.state='open'""",
-                                 (user_id,q['season'])).fetchall()
+                                 (user_id,season)).fetchall()
             for row in waiting:
                 self._expire_entries(db,row['queue_id'],now)
             if db.execute("""SELECT 1 FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
                              WHERE p.user_id=? AND q.season=? AND q.state!='closed'""",
-                          (user_id,q['season'])).fetchone():
+                          (user_id,season)).fetchone():
                 raise LabError('You are already in an active mogi or standby list. Drop from it first.')
             for old in db.execute("""SELECT h.queue_id FROM mogi_room_handoffs h
                                       JOIN mogi_queues old ON old.id=h.queue_id
                                       JOIN mogi_players p ON p.queue_id=h.queue_id
                                       WHERE p.user_id=? AND old.season=? AND h.finished_at IS NULL""",
-                                  (user_id,q['season'])):
+                                  (user_id,season)):
                 if any(r['user_id']==user_id for r in self._ordered(db,old['queue_id'])[:STARTERS]):
                     raise LabError('You are still in a playing room. A Reporter or staff member must finish it before you can join again.')
-            ordered = self._ordered(db,q['id'])
+            auto_started = q is None
+            queue_id = self._new_queue(db,season,channel_id,user_id,now,2) if auto_started else q['id']
+            ordered = self._ordered(db,queue_id)
             if len(ordered) >= CAPACITY:
                 raise LabError('The 12 starter and 3 standby slots are all filled.')
             position = ordered[-1]['position']+1 if ordered else 1
             db.execute("""INSERT INTO mogi_players(queue_id,user_id,position,touched_at,drop_after,host_volunteer)
                           VALUES (?,?,?,?,?,?)""",
-                       (q['id'],user_id,position,now,self.clock()+DROP_DELAY_SECONDS,int(can_host)))
-            db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,q['id']))
-            full_now = len(ordered)==STARTERS-1
+                       (queue_id,user_id,position,now,self.clock()+DROP_DELAY_SECONDS,int(can_host)))
+            db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,queue_id))
+            count = len(ordered)+1
+            full_now = count==STARTERS
             if full_now:
-                self._start_vote(db,q['id'],now)
-            return self._state(db,q['id'],full_now=full_now)
+                self._start_vote(db,queue_id,now)
+            elif count in THRESHOLD_COUNTS:
+                db.execute('INSERT OR IGNORE INTO mogi_thresholds(queue_id,needed) VALUES (?,?)',
+                           (queue_id,STARTERS-count))
+            return self._state(db,queue_id,full_now=full_now,auto_started=auto_started)
 
     def drop(self, channel_id, user_id, *, expected_queue_id=None):
         return self._remove(channel_id,user_id,False,expected_queue_id=expected_queue_id)
@@ -261,23 +286,27 @@ class MogiQueues:
                 db.execute('DELETE FROM mogi_votes WHERE queue_id=?',(q['id'],))
                 db.execute("""UPDATE mogi_queues SET state='open',full_at=NULL,vote_deadline=NULL,
                               team_size=NULL,teams=NULL WHERE id=?""",(q['id'],))
-                db.execute('UPDATE mogi_players SET touched_at=?,warned_at=NULL WHERE queue_id=?',(now,q['id']))
+                db.execute('UPDATE mogi_players SET touched_at=? WHERE queue_id=?',(now,q['id']))
                 reopened = True
         return self._state(db,q['id'],promoted=promoted,reopened=reopened,full_now=full_now,
                            teams_changed=teams_changed)
 
-    def touch(self, channel_id, user_id):
+    def record_chat(self, channel_id, user_id, *, posted_at):
+        """Refresh a waiting seat from message metadata without retaining message content."""
+        posted_at = int(posted_at)
         with self._transaction() as (db, now):
-            self._registered(db,user_id)
-            q = self._queue(db,channel_id)
-            if q['state']!='open':
-                raise LabError('This mogi already has its starters. Active rooms do not need a check-in.')
-            if not db.execute("""UPDATE mogi_players SET touched_at=?,warned_at=NULL
-                                WHERE queue_id=? AND user_id=? AND (warned_at IS NULL OR warned_at>?)""",
-                              (now,q['id'],user_id,now-WARNING_GRACE_SECONDS)).rowcount:
-                raise LabError('You are not waiting in this queue, or your slot expired. Use /mogi join.')
-            db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,q['id']))
-            return self._state(db,q['id'])
+            posted = min(now, posted_at)
+            if posted<=now-WAIT_SECONDS:
+                return False
+            q = self._queue(db,channel_id,allow_missing=True)
+            if q is None or q['state']!='open':
+                return False
+            changed = db.execute("""UPDATE mogi_players SET touched_at=?
+                                    WHERE queue_id=? AND user_id=? AND touched_at<? AND touched_at>?""",
+                                 (posted,q['id'],user_id,posted,posted-WAIT_SECONDS)).rowcount
+            if changed:
+                db.execute('UPDATE mogi_queues SET activity=MAX(activity,?) WHERE id=?',(posted,q['id']))
+            return bool(changed)
 
     def end(self, channel_id, user_id, privileged=False):
         with self._transaction() as (db, now):
@@ -408,25 +437,25 @@ class MogiQueues:
 
     @staticmethod
     def _expire_entries(db, queue_id, now):
-        db.execute("""DELETE FROM mogi_players WHERE queue_id=? AND touched_at<=?
-                      AND warned_at IS NOT NULL AND warned_at<=?""",
-                   (queue_id,now-WAIT_SECONDS,now-WARNING_GRACE_SECONDS))
+        db.execute('DELETE FROM mogi_players WHERE queue_id=? AND touched_at<=?',
+                   (queue_id,now-WAIT_SECONDS))
 
-    @staticmethod
-    def _warning_rows(db, queue_id, now):
-        return [dict(row) for row in db.execute("""
-            SELECT p.user_id,p.touched_at FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
-            WHERE q.id=? AND q.state='open' AND p.touched_at<=? AND p.warned_at IS NULL ORDER BY p.position
-        """,(queue_id,now-WARN_AFTER_SECONDS))]
+    def _close_inactive(self, db, q, now):
+        if now-q['activity']>=WAIT_SECONDS and not self._ordered(db,q['id']):
+            db.execute("UPDATE mogi_queues SET state='closed',close_reason='inactive' WHERE id=?",(q['id'],))
+            return True
+        return False
 
-    def warning_targets(self, state):
+    def threshold_current(self, state):
+        """Do not post a recruitment count that is no longer accurate."""
         with self.store.connect() as db:
             db.execute('BEGIN')
-            if state['season']!=self._season(db):
-                return []
-            expected = {(r['user_id'],r['touched_at']) for r in state['warning_users']}
-            return [r['user_id'] for r in self._warning_rows(db,state['id'],int(self.clock()))
-                    if (r['user_id'],r['touched_at']) in expected]
+            q = self._queue(db,state['channel_id'],allow_missing=True)
+            if q is None or q['id']!=state['id'] or q['state']!='open':
+                return False
+            count = db.execute('SELECT COUNT(*) FROM mogi_players WHERE queue_id=? AND touched_at>?',
+                               (q['id'],int(self.clock())-WAIT_SECONDS)).fetchone()[0]
+            return count==STARTERS-state['needed']
 
     def finalize_due(self, channel_ids):
         """Expire open seats and finalize votes. Pending notices survive crashes and restarts."""
@@ -445,11 +474,14 @@ class MogiQueues:
                     continue
                 if q['state']=='open':
                     self._expire_entries(db,q['id'],now)
-                    warnings = self._warning_rows(db,q['id'],now)
-                    if warnings:
-                        pending.append(('warning',self._state(db,q['id'],warning_users=warnings)))
-                    if now-q['activity']>=WAIT_SECONDS and not self._ordered(db,q['id']):
-                        db.execute("UPDATE mogi_queues SET state='closed',close_reason='inactive' WHERE id=?",(q['id'],))
+                    if not self._close_inactive(db,q,now):
+                        count = len(self._ordered(db,q['id']))
+                        needed = STARTERS-count
+                        if count in THRESHOLD_COUNTS and db.execute(
+                            'SELECT 1 FROM mogi_thresholds WHERE queue_id=? AND needed=? AND delivered=0',
+                            (q['id'],needed)
+                        ).fetchone():
+                            pending.append(('threshold',self._state(db,q['id'],needed=needed)))
                 elif q['vote_deadline'] is not None and now>=q['vote_deadline']:
                     roster = [r['user_id'] for r in self._ordered(db,q['id'])[:STARTERS]]
                     counts = self._state(db,q['id'])['vote_counts']
@@ -482,12 +514,9 @@ class MogiQueues:
 
     def mark_delivered(self, state, kind):
         with self._transaction() as (db, now):
-            if kind=='warning':
-                season=self._season(db)
-                db.executemany("""UPDATE mogi_players SET warned_at=? WHERE queue_id=? AND user_id=?
-                    AND touched_at=? AND warned_at IS NULL AND EXISTS (SELECT 1 FROM mogi_queues q
-                    WHERE q.id=mogi_players.queue_id AND q.state='open' AND q.season=?)""",
-                    [(now,state['id'],r['user_id'],r['touched_at'],season) for r in state['warning_users']])
+            if kind=='threshold':
+                db.execute('UPDATE mogi_thresholds SET delivered=1 WHERE queue_id=? AND needed=?',
+                           (state['id'],state['needed']))
             elif kind=='closed':
                 db.execute('UPDATE mogi_auto_closures SET delivered=1 WHERE queue_id=?',(state['id'],))
             else:
