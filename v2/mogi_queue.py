@@ -10,9 +10,11 @@ from v2.lab_store import LabError
 STARTERS = 12
 CAPACITY = 15
 DROP_DELAY_SECONDS = 15
+REJOIN_DELAY_SECONDS = 15
 FORMATS = (1, 2, 3, 4)
 VOTE_SECONDS = 60
 WAIT_SECONDS = 5 * 60
+INACTIVITY_REMINDER_SECONDS = 60
 THRESHOLD_COUNTS = (6, 11)
 STALE_FULL_SECONDS = 120 * 60
 RECRUIT_COOLDOWN_SECONDS = 5 * 60
@@ -68,11 +70,27 @@ class MogiQueues:
                     queue_id INTEGER PRIMARY KEY REFERENCES mogi_queues(id),
                     was_playing INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS mogi_inactive_removals (
+                    id INTEGER PRIMARY KEY, queue_id INTEGER NOT NULL REFERENCES mogi_queues(id),
+                    user_id INTEGER NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS mogi_pending_inactive_removals
+                    ON mogi_inactive_removals(queue_id) WHERE delivered=0;
+                CREATE TABLE IF NOT EXISTS mogi_inactivity_reminders (
+                    queue_id INTEGER NOT NULL, user_id INTEGER NOT NULL, touched_at INTEGER NOT NULL,
+                    PRIMARY KEY(queue_id,user_id), FOREIGN KEY(queue_id,user_id)
+                        REFERENCES mogi_players(queue_id,user_id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS mogi_thresholds (
                     queue_id INTEGER NOT NULL REFERENCES mogi_queues(id),
                     needed INTEGER NOT NULL CHECK(needed IN (6,1)),
                     delivered INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(queue_id,needed)
+                );
+                CREATE TABLE IF NOT EXISTS mogi_rejoin_delays (
+                    season TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES players(user_id),
+                    rejoin_after REAL NOT NULL, PRIMARY KEY(season,user_id)
                 );
                 CREATE TABLE IF NOT EXISTS mogi_schema_changes (name TEXT PRIMARY KEY);
 
@@ -174,6 +192,13 @@ class MogiQueues:
             self._registered(db,user_id)
             season = self._season(db)
             q = self._queue(db,channel_id,expected_queue_id=expected_queue_id,allow_missing=True)
+            wait = db.execute('SELECT rejoin_after FROM mogi_rejoin_delays WHERE season=? AND user_id=?',
+                              (season,user_id)).fetchone()
+            if wait is not None:
+                remaining = math.ceil(wait['rejoin_after']-self.clock())
+                if remaining>0:
+                    unit = 'second' if remaining==1 else 'seconds'
+                    raise LabError(f'Wait {remaining} more {unit} before joining a mogi.')
             if q is not None and q['state']=='open':
                 self._expire_entries(db,q['id'],now)
                 if self._close_inactive(db,q,now):
@@ -208,11 +233,13 @@ class MogiQueues:
             queue_id = self._new_queue(db,season,channel_id,user_id,now,2) if auto_started else q['id']
             ordered = self._ordered(db,queue_id)
             if len(ordered) >= CAPACITY:
-                raise LabError('The 12 starter and 3 standby slots are all filled.')
+                raise LabError('All 12 player spots and 3 standby spots are filled.')
             position = ordered[-1]['position']+1 if ordered else 1
             db.execute("""INSERT INTO mogi_players(queue_id,user_id,position,touched_at,drop_after,host_volunteer)
                           VALUES (?,?,?,?,?,?)""",
                        (queue_id,user_id,position,now,self.clock()+DROP_DELAY_SECONDS,int(can_host)))
+            if wait is not None:
+                db.execute('DELETE FROM mogi_rejoin_delays WHERE season=? AND user_id=?',(season,user_id))
             db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,queue_id))
             count = len(ordered)+1
             full_now = count==STARTERS
@@ -256,13 +283,18 @@ class MogiQueues:
                 raise LabError('Teams are set. Ask a Reporter or staff member to arrange a substitute.')
             if len(roster)==STARTERS:
                 raise LabError('No standby is available. Have a substitute join the queue first, or close the mogi.')
+        dropped = dict(db.execute('SELECT user_id,name FROM players WHERE user_id=?',(user_id,)).fetchone())
         if not operator:
             deadline=db.execute('SELECT drop_after FROM mogi_players WHERE queue_id=? AND user_id=?',
                                 (q['id'],user_id)).fetchone()[0]
-            remaining=math.ceil(deadline-self.clock())
+            dropped_at=self.clock()
+            remaining=math.ceil(deadline-dropped_at)
             if remaining>0:
                 unit='second' if remaining==1 else 'seconds'
                 raise LabError(f'Wait {remaining} more {unit} before dropping.')
+            db.execute("""INSERT INTO mogi_rejoin_delays(season,user_id,rejoin_after) VALUES (?,?,?)
+                          ON CONFLICT(season,user_id) DO UPDATE SET rejoin_after=excluded.rejoin_after""",
+                       (q['season'],user_id,dropped_at+REJOIN_DELAY_SECONDS))
         db.execute('DELETE FROM mogi_players WHERE queue_id=? AND user_id=?',(q['id'],user_id))
         db.execute('UPDATE mogi_queues SET activity=? WHERE id=?',(now,q['id']))
         promoted = None
@@ -289,7 +321,7 @@ class MogiQueues:
                 db.execute('UPDATE mogi_players SET touched_at=? WHERE queue_id=?',(now,q['id']))
                 reopened = True
         return self._state(db,q['id'],promoted=promoted,reopened=reopened,full_now=full_now,
-                           teams_changed=teams_changed)
+                           teams_changed=teams_changed,dropped=dropped)
 
     def record_chat(self, channel_id, user_id, *, posted_at):
         """Refresh a waiting seat from message metadata without retaining message content."""
@@ -316,7 +348,7 @@ class MogiQueues:
                 q['full_at'] is not None and now-q['full_at']>=PLAYER_END_SECONDS
                 and user_id in [r['user_id'] for r in roster[:STARTERS]]
             ):
-                raise LabError('Staff/Reporters can end a mogi; a starter can end it after it has been full for 40 minutes.')
+                raise LabError('Staff or Reporters can end a mogi. One of the 12 players can end it after it has been full for 40 minutes.')
             db.execute("UPDATE mogi_queues SET state='closed',close_reason='ended' WHERE id=?",(q['id'],))
             return self._state(db,q['id'])
 
@@ -408,9 +440,9 @@ class MogiQueues:
         with self._transaction() as (db, now):
             q = self._queue(db,channel_id)
             if q['state']!='full':
-                raise LabError('A full lineup is required to notify starters.')
+                raise LabError('A full lineup is required to notify players.')
             if q['last_notify'] is not None and now-q['last_notify']<120:
-                raise LabError('Starters were notified recently. Wait two minutes between notifications.')
+                raise LabError('Players were notified recently. Wait two minutes between notifications.')
             db.execute('UPDATE mogi_queues SET last_notify=? WHERE id=?',(now,q['id']))
             return self._state(db,q['id'])
 
@@ -437,8 +469,14 @@ class MogiQueues:
 
     @staticmethod
     def _expire_entries(db, queue_id, now):
+        # A slash command can expire a seat before the maintenance worker gets there.
+        # Record the notice in the same transaction so it survives either path.
+        cutoff = now-WAIT_SECONDS
+        db.execute('''INSERT INTO mogi_inactive_removals(queue_id,user_id)
+                   SELECT queue_id,user_id FROM mogi_players
+                   WHERE queue_id=? AND touched_at<=? ORDER BY position''', (queue_id,cutoff))
         db.execute('DELETE FROM mogi_players WHERE queue_id=? AND touched_at<=?',
-                   (queue_id,now-WAIT_SECONDS))
+                   (queue_id,cutoff))
 
     def _close_inactive(self, db, q, now):
         if now-q['activity']>=WAIT_SECONDS and not self._ordered(db,q['id']):
@@ -456,6 +494,35 @@ class MogiQueues:
             count = db.execute('SELECT COUNT(*) FROM mogi_players WHERE queue_id=? AND touched_at>?',
                                (q['id'],int(self.clock())-WAIT_SECONDS)).fetchone()[0]
             return count==STARTERS-state['needed']
+
+    def _due_reminders(self, db, queue_id, now, user_id=None):
+        cutoff = now-WAIT_SECONDS
+        return db.execute('''SELECT m.user_id,m.touched_at FROM mogi_players m
+                             LEFT JOIN mogi_inactivity_reminders r
+                               ON r.queue_id=m.queue_id AND r.user_id=m.user_id AND r.touched_at=m.touched_at
+                             WHERE m.queue_id=? AND m.touched_at>? AND m.touched_at<=?
+                               AND r.user_id IS NULL AND (? IS NULL OR m.user_id=?) ORDER BY m.position''',
+                          (queue_id,cutoff,cutoff+INACTIVITY_REMINDER_SECONDS,user_id,user_id))
+
+    def reminder_current(self, state):
+        """A player's chat or a full queue can supersede a pending reminder."""
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            q = self._queue(db,state['channel_id'],allow_missing=True)
+            if q is None or q['id']!=state['id'] or q['state']!='open':
+                return False
+            row = self._due_reminders(db,q['id'],int(self.clock()),state['user_id']).fetchone()
+            return row is not None and row['touched_at']==state['touched_at']
+
+    def rejoined_after_inactivity(self, state):
+        # A new /can can take a spot before the removal post goes out.
+        # Keep the removal notice accurate about which spot was lost.
+        with self.store.connect() as db:
+            row = db.execute('''SELECT 1 FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
+                                WHERE q.season=? AND q.channel_id=? AND p.user_id=?
+                                  AND (q.state='full' OR (q.state='open' AND p.touched_at>?))''',
+                             (self._season(db),state['channel_id'],state['user_id'],int(self.clock())-WAIT_SECONDS)).fetchone()
+            return row is not None
 
     def finalize_due(self, channel_ids):
         """Expire open seats and finalize votes. Pending notices survive crashes and restarts."""
@@ -475,6 +542,9 @@ class MogiQueues:
                 if q['state']=='open':
                     self._expire_entries(db,q['id'],now)
                     if not self._close_inactive(db,q,now):
+                        for row in self._due_reminders(db,q['id'],now):
+                            pending.append(('reminder', {**dict(row),'id':q['id'],'channel_id':q['channel_id'],
+                                                        'idle_deadline':row['touched_at']+WAIT_SECONDS}))
                         count = len(self._ordered(db,q['id']))
                         needed = STARTERS-count
                         if count in THRESHOLD_COUNTS and db.execute(
@@ -503,6 +573,11 @@ class MogiQueues:
                                     ON q.id=c.queue_id WHERE q.season=? AND c.delivered=0 ORDER BY q.id""",(season,)):
                 if row['channel_id'] in channels:
                     pending.append(('closed',self._state(db,row['queue_id'],was_playing=bool(row['was_playing']))))
+            for row in db.execute('''SELECT r.id AS removal_id,r.queue_id AS id,r.user_id,q.channel_id
+                                    FROM mogi_inactive_removals r JOIN mogi_queues q ON q.id=r.queue_id
+                                    WHERE q.season=? AND r.delivered=0 ORDER BY r.id''',(season,)):
+                if row['channel_id'] in channels:
+                    pending.append(('inactive',dict(row)))
             for q in db.execute("SELECT * FROM mogi_queues WHERE season=? AND state='full' ORDER BY id", (season,)):
                 if q['channel_id'] not in channels:
                     continue
@@ -517,6 +592,14 @@ class MogiQueues:
             if kind=='threshold':
                 db.execute('UPDATE mogi_thresholds SET delivered=1 WHERE queue_id=? AND needed=?',
                            (state['id'],state['needed']))
+            elif kind=='inactive':
+                db.execute('UPDATE mogi_inactive_removals SET delivered=1 WHERE id=?', (state['removal_id'],))
+            elif kind=='reminder':
+                db.execute('''INSERT INTO mogi_inactivity_reminders(queue_id,user_id,touched_at)
+                              SELECT queue_id,user_id,touched_at FROM mogi_players
+                              WHERE queue_id=? AND user_id=? AND touched_at=?
+                              ON CONFLICT(queue_id,user_id) DO UPDATE SET touched_at=excluded.touched_at''',
+                           (state['id'],state['user_id'],state['touched_at']))
             elif kind=='closed':
                 db.execute('UPDATE mogi_auto_closures SET delivered=1 WHERE queue_id=?',(state['id'],))
             else:

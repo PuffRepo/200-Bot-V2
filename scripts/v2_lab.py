@@ -984,8 +984,9 @@ async def serve_lab(token: str, runtime=None) -> int:
     async def mogi_maintenance():
         retries={}
         async def deliver(kind,state):
-            revision_key={'full':'vote_round','teams':'team_revision','threshold':'needed'}.get(kind)
-            revision=state[revision_key] if revision_key is not None else None
+            revision_fields={'full':('vote_round',),'teams':('team_revision',),'threshold':('needed',),
+                             'inactive':('removal_id',),'reminder':('user_id','touched_at')}
+            revision=tuple(state[f] for f in revision_fields.get(kind,()))
             key=(kind,state['id'],revision)
             if retries.get(key,0)>asyncio.get_running_loop().time():
                 return

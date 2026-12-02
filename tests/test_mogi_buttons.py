@@ -25,7 +25,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
         self.queues = SimpleNamespace(
             start=Mock(return_value=self.open_mogi),
             join=Mock(return_value=self.joined_mogi),
-            drop=Mock(return_value=self.open_mogi),
+            drop=Mock(return_value={**self.open_mogi, 'dropped':self.joined_mogi['players'][0]}),
             lineup=Mock(return_value=self.joined_mogi),
             vote=Mock(),
         )
@@ -62,6 +62,7 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
 
         text,_ = _teams({'state':'full','team_size':2,'teams':[[101,102]],'hosts':[101],
                          'players':[{'user_id':101,'name':'Host'},{'user_id':102,'name':'Racer'}]},200)
+        self.assertIn('`Mogi Teams` · 2v2\n`1.` Host / Racer',text)
         self.assertIn('share the room code',text)
         self.assertNotIn('friend code',text.lower())
 
@@ -121,7 +122,8 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
 
             await buttons['drop'].callback(self.interaction)
             self.queues.drop.assert_called_once_with(200, 101, expected_queue_id=11)
-            self.assertIn('Dropped', self.channel.send.await_args.args[0])
+            self.assertEqual(self.channel.send.await_args.args[0],
+                             'Beltran900 has dropped from the mogi -- 0 players\nYou can `/c` in 15 seconds.')
 
     async def test_can_host_button_records_host_intent_for_its_queue(self):
         self.queues.start.return_value = {**self.open_mogi, 'id': 12}

@@ -48,7 +48,7 @@ class MogiQueueTest(unittest.TestCase):
         self.assertEqual([p['user_id'] for p in lineup['players']],list(range(1,16)))
         self.assertEqual(lineup['players'][1],dict(user_id=2,name='猫 kart',mmr=8791))
         self.assertIsNone(lineup['players'][0]['mmr'])
-        with self.assertRaisesRegex(LabError,'standby slots'):self.queues.join(10,16)
+        with self.assertRaisesRegex(LabError,'standby spots'):self.queues.join(10,16)
         with self.assertRaisesRegex(LabError,'Verify'):self.queues.join(10,999)
 
     def test_only_one_active_queue_per_user_under_concurrent_joins(self):
@@ -332,17 +332,21 @@ class MogiQueueTest(unittest.TestCase):
         self.assertFalse(self.queues.record_chat(10,18,posted_at=self.now))
         self.assertFalse(self.queues.record_chat(11,1,posted_at=self.now))
         self.assertTrue(self.queues.record_chat(10,2,posted_at=self.now))
-        self.assertEqual(self.queues.finalize_due([10,11]),[])
+        [(kind,notice)]=self.queues.finalize_due([10,11])
+        self.assertEqual((kind,notice['user_id']),('reminder',1))
         self.assertEqual(len(self.queues.lineup(10)['players']),2)
         self.queues=self.make_queue()
         self.now+=1
         self.assertFalse(self.queues.record_chat(10,2,posted_at=self.now-2))
         self.assertFalse(self.queues.record_chat(10,1,posted_at=self.now))
-        self.assertEqual(self.queues.finalize_due([10,11]),[])
+        [(kind,notice)]=self.queues.finalize_due([10,11])
+        self.assertEqual((kind,notice['user_id']),('inactive',1))
+        self.queues.mark_delivered(notice,kind)
         self.assertEqual([r['user_id'] for r in self.queues.lineup(10)['players']],[2])
         self.assertEqual(self.queues.lineup(11)['state'],'closed')
         self.now+=299
-        self.assertEqual(self.queues.finalize_due([10,11]),[])
+        [(kind,notice)]=self.queues.finalize_due([10,11])
+        self.assertEqual((kind,notice['user_id']),('inactive',2))
         self.assertEqual(self.queues.active([10,11]),[])
         self.assertTrue(self.queues.join(10,1)['auto_started'])
 
@@ -365,10 +369,12 @@ class MogiQueueTest(unittest.TestCase):
         self.assertEqual(self.queues.lineup(10)['players'],original['players'])
         self.now+=299
         self.queues=self.make_queue()
-        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertCountEqual([(kind,row['user_id']) for kind,row in self.queues.finalize_due([10])],
+                              [('reminder',1),('reminder',2)])
         self.assertEqual(self.queues.lineup(10)['id'],original['id'])
         self.now+=1
-        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertCountEqual([(kind,row['user_id']) for kind,row in self.queues.finalize_due([10])],
+                              [('inactive',1),('inactive',2)])
         self.assertEqual(self.queues.active([10]),[])
 
     def test_thresholds_are_once_per_queue_and_survive_restart_and_roster_flapping(self):
@@ -385,6 +391,7 @@ class MogiQueueTest(unittest.TestCase):
         self.queues=self.make_queue()
         self.now+=15
         self.queues.drop(10,6)
+        self.now+=15
         self.queues.join(10,6)
         self.assertEqual(self.queues.finalize_due([10]),[])
         for uid in range(7,12):

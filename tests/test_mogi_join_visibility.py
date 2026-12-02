@@ -23,6 +23,7 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
             'players': [{'user_id': 101, 'name': 'Beltran900', 'mmr': 900}],
         }
         self.queues = SimpleNamespace(join=Mock(return_value=self.state),
+                                      drop=Mock(),
                                       lineup=Mock(return_value=self.state),
                                       teams=Mock())
         self.original = AsyncMock()
@@ -72,6 +73,19 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('This mogi is full', args.args[0])
         self.assertTrue(args.kwargs['ephemeral'])
 
+    async def test_drop_uses_registered_name_count_and_rejoin_delay_in_the_channel(self):
+        self.assertIs(self.commands['drop'], self.commands['d'])
+        self.queues.drop.return_value = {**self.state,
+                                        'dropped': self.state['players'][0],
+                                        'players': [{'user_id': uid} for uid in range(102,106)]}
+        await self.commands['d'](self.ctx)
+
+        self.queues.drop.assert_called_once_with(200, 101)
+        self.public.assert_awaited_once()
+        self.assertEqual(self.public.await_args.args[0],
+                         'Beltran900 has dropped from the mogi -- 4 players\nYou can `/c` in 15 seconds.')
+        self.assertEqual(self.public.await_args.kwargs['allowed_mentions'].to_dict()['parse'], [])
+
     async def test_first_can_and_canhost_announce_the_new_queue_with_buttons(self):
         self.state['auto_started'] = True
         for name, kwargs in (('can', {}), ('canhost', {'can_host': True})):
@@ -94,8 +108,9 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
 
         self.queues.lineup.assert_called_once_with(200)
         message = self.public.await_args.args[0]
-        self.assertIn('Beltran900 — 900 MMR', message)
-        self.assertIn('Fresh Racer — Unplaced', message)
+        self.assertIn('`Mogi List` · 2/12 players', message)
+        self.assertIn('`1.` Beltran900 — 900 MMR', message)
+        self.assertIn('`2.` Fresh Racer — Unplaced', message)
         self.assertNotIn('Unplaced MMR', message)
         self.assertNotIn('#11', message)
         self.assertEqual(self.public.await_args.kwargs['allowed_mentions'].to_dict()['parse'], [])
@@ -119,6 +134,5 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         await self.commands['teams'](self.ctx)
 
         self.queues.teams.assert_called_once_with(200)
-        self.assertIn('Mogi teams · FFA', self.public.await_args.args[0])
-        self.assertIn('Beltran900', self.public.await_args.args[0])
+        self.assertIn('`Mogi Teams` · FFA\n`1.` Beltran900', self.public.await_args.args[0])
         self.ctx.followup.send.assert_not_awaited()
