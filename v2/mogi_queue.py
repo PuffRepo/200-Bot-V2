@@ -57,6 +57,7 @@ class MogiQueues:
                 CREATE INDEX IF NOT EXISTS mogi_player_queues ON mogi_players(user_id);
                 CREATE TABLE IF NOT EXISTS mogi_votes (
                     queue_id INTEGER NOT NULL, user_id INTEGER NOT NULL, format_size INTEGER NOT NULL,
+                    interaction_id INTEGER,
                     PRIMARY KEY(queue_id,user_id),
                     FOREIGN KEY(queue_id,user_id) REFERENCES mogi_players(queue_id,user_id) ON DELETE CASCADE
                 );
@@ -103,6 +104,8 @@ class MogiQueues:
             db.execute('BEGIN IMMEDIATE')
             if 'team_ratings' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_queues)')}:
                 db.execute('ALTER TABLE mogi_queues ADD COLUMN team_ratings TEXT')
+            if 'interaction_id' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_votes)')}:
+                db.execute('ALTER TABLE mogi_votes ADD COLUMN interaction_id INTEGER')
             columns={r['name'] for r in db.execute('PRAGMA table_info(mogi_players)')}
             if 'drop_after' not in columns:
                 db.execute('ALTER TABLE mogi_players ADD COLUMN drop_after REAL NOT NULL DEFAULT 0')
@@ -464,7 +467,7 @@ class MogiQueues:
             db.execute('UPDATE mogi_queues SET last_notify=? WHERE id=?',(now,q['id']))
             return self._state(db,q['id'])
 
-    def vote(self, channel_id, user_id, format_size, *, queue_id=None, vote_round=None):
+    def vote(self, channel_id, user_id, format_size, *, queue_id=None, vote_round=None, interaction_id=None):
         self._check_format(format_size)
         with self._transaction() as (db, now):
             q = self._queue(db,channel_id)
@@ -474,10 +477,18 @@ class MogiQueues:
                 raise LabError('This format vote is no longer open.')
             if user_id not in [r['user_id'] for r in self._ordered(db,q['id'])[:STARTERS]]:
                 raise LabError('Only the first 12 players can vote on the format.')
-            db.execute("""INSERT INTO mogi_votes VALUES (?,?,?)
-                          ON CONFLICT(queue_id,user_id) DO UPDATE SET format_size=excluded.format_size""",
-                       (q['id'],user_id,format_size))
-            return self._state(db,q['id'])
+            if interaction_id is not None and (type(interaction_id) is not int or not 0<interaction_id<2**63):
+                raise LabError('Invalid Discord vote interaction.')
+            # Discord handlers may finish out of order. Legacy unversioned votes
+            # remain editable until an interaction ID establishes their order.
+            result = db.execute("""INSERT INTO mogi_votes(queue_id,user_id,format_size,interaction_id)
+                                   VALUES (?,?,?,?)
+                                   ON CONFLICT(queue_id,user_id) DO UPDATE SET
+                                       format_size=excluded.format_size, interaction_id=excluded.interaction_id
+                                   WHERE mogi_votes.interaction_id IS NULL
+                                       OR excluded.interaction_id>mogi_votes.interaction_id""",
+                                (q['id'],user_id,format_size,interaction_id))
+            return self._state(db,q['id'],vote_recorded=bool(result.rowcount))
 
     def teams(self, channel_id):
         state = self.lineup(channel_id)

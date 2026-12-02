@@ -172,6 +172,48 @@ class MogiQueueTest(unittest.TestCase):
             for table in ('tables','rating_events','season_ratings'):
                 self.assertEqual(db.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
 
+    def test_vote_migration_preserves_and_versions_existing_votes(self):
+        self.fill()
+        self.assertTrue(self.queues.vote(10,1,2)['vote_recorded'])
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE mogi_votes DROP COLUMN interaction_id')
+        self.queues=self.make_queue()
+        self.assertEqual(self.queues.lineup(10)['vote_counts'][2],1)
+        self.assertTrue(self.queues.vote(10,1,3)['vote_recorded'])
+        self.assertTrue(self.queues.vote(10,1,4,interaction_id=2**60)['vote_recorded'])
+        self.queues=self.make_queue()
+        stale=self.queues.vote(10,1,1)
+        self.assertFalse(stale['vote_recorded'])
+        self.assertEqual(stale['vote_counts'],{1:0,2:0,3:0,4:1})
+
+    def test_vote_interaction_ids_ignore_duplicate_and_out_of_order_delivery(self):
+        state=self.fill(count=13)
+        context={'queue_id':state['id'],'vote_round':state['vote_round']}
+        recent=2**60+2
+        latest=self.queues.vote(10,1,3,interaction_id=recent,**context)
+        self.assertTrue(latest['vote_recorded'])
+        for duplicate_or_older in [recent,recent-1]:
+            ignored=self.queues.vote(10,1,2,interaction_id=duplicate_or_older,**context)
+            self.assertFalse(ignored['vote_recorded'])
+            self.assertEqual(ignored['vote_counts'],{1:0,2:0,3:1,4:0})
+        replacement=self.queues.vote(10,1,4,interaction_id=recent+1,**context)
+        self.assertTrue(replacement['vote_recorded'])
+        self.assertEqual(replacement['vote_counts'],{1:0,2:0,3:0,4:1})
+
+    def test_versioned_votes_still_require_current_context_and_eligible_player(self):
+        state=self.fill(count=13)
+        context={'queue_id':state['id'],'vote_round':state['vote_round']}
+        self.queues.vote(10,1,2,interaction_id=101,**context)
+        for wrong in [{'queue_id':state['id']+1},{'vote_round':state['vote_round']-1}]:
+            with self.assertRaisesRegex(LabError,'vote is no longer open'):
+                self.queues.vote(10,1,3,interaction_id=102,**{**context,**wrong})
+        with self.assertRaisesRegex(LabError,'first 12'):
+            self.queues.vote(10,13,3,interaction_id=103,**context)
+        self.now+=60
+        with self.assertRaisesRegex(LabError,'vote is no longer open'):
+            self.queues.vote(10,1,3,interaction_id=104,**context)
+        self.assertEqual(self.queues.lineup(10)['vote_counts'],{1:0,2:1,3:0,4:0})
+
     def test_standby_promotion_invalidates_old_buttons_and_keeps_saved_teams(self):
         full=self.fill(count=15)
         self.queues.vote(10,1,1)
