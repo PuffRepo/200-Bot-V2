@@ -45,23 +45,31 @@ def _teams(state, submission_channel_id, table_command='table'):
     size = state['team_size']
     placement_mmr = state.get('unplaced_mmr')
     lines = [f"`Mogi Teams` · {FORMAT_NAMES[size]}"]
+    seeded = []
     scores = []
     uses_placement_estimate = False
-    for index, team in enumerate(state['teams'], 1):
+    for team in state['teams']:
         names = [players[uid]['name'] for uid in team]
+        # Keep result submission in draw order; rating rounding can depend on it.
+        scores.extend((name, 0) for name in names)
         ratings = [snapshot.get(uid, players[uid].get('mmr')) for uid in team]
         if size == 1:
-            rating = ratings[0]
-            label = f'{rating} MMR' if rating is not None else 'Unplaced'
+            seed = ratings[0]
+            label = f'{seed} MMR' if seed is not None else 'Unplaced'
         elif None in ratings and placement_mmr is None:
+            seed = None
             label = 'Average MMR unavailable'
         else:
             uses_placement_estimate |= None in ratings
-            average = sum(placement_mmr if rating is None else rating for rating in ratings) / len(ratings)
-            display_average = f'{average:.2f}'.rstrip('0').rstrip('.')
+            # Equal-size teams can be ranked by the exact total without rounding ties.
+            seed = sum(placement_mmr if rating is None else rating for rating in ratings)
+            display_average = f'{seed / size:.2f}'.rstrip('0').rstrip('.')
             label = f'{display_average} average MMR'
+        seeded.append((seed, names, label))
+    # Preserve the saved order for equal seeds and leave teammate membership and order intact.
+    seeded.sort(key=lambda row: (row[0] is not None, row[0] or 0), reverse=True)
+    for index, (_, names, label) in enumerate(seeded, 1):
         lines.append(f"`{index}.` "+' / '.join(_safe(name) for name in names)+f' — {label}')
-        scores.extend((name, 0) for name in names)
     if uses_placement_estimate:
         lines.append(f'Team averages count unplaced players at {placement_mmr} MMR (placement estimate).')
     if state.get('state') == 'playing':
@@ -80,7 +88,7 @@ def _teams(state, submission_channel_id, table_command='table'):
     # Escape every backtick in the JSON text to keep arbitrary names in the code block.
     template = json.dumps(scores, ensure_ascii=False, separators=(',', ':'))
     lines.append(f'Reporter: run `/{table_command}` in <#{submission_channel_id}> with '
-                 f'`format_size:{size}`. Replace the zeros with race totals (984 combined); keep the team order.')
+                 f'`format_size:{size}`. Enter race totals by name (984 combined). Keep the template order.')
     body = '\n'.join(lines)
     inline = body+'\n```json\n'+template.replace('`', '\\u0060')+'\n```'
     # Count UTF-16 units conservatively for Discord's 2,000 character limit.
