@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import discord
 
 from v2.lab_store import LabError
-from v2.mogi_queue import DROP_DELAY_SECONDS
+from v2.mogi_queue import DROP_DELAY_SECONDS, REJOIN_DELAY_SECONDS
 from v2.mogi_room_picker import MogiRoomPicker
 
 
@@ -25,7 +25,7 @@ def _safe(text):
 def _lineup(state):
     players = state['players']
     status = {'closed': ' · closed', 'playing': ' · racing'}.get(state['state'], '')
-    lines = [f"Mogi lineup · {min(len(players), ROOM_SIZE)}/{ROOM_SIZE} starters{status}"]
+    lines = [f"`Mogi List` · {min(len(players), ROOM_SIZE)}/{ROOM_SIZE} players{status}"]
     hosts = set(state.get('hosts', ()))
     for position, player in enumerate(players, 1):
         if position == ROOM_SIZE + 1:
@@ -33,7 +33,7 @@ def _lineup(state):
         rating = player['mmr']
         mmr = f'{rating} MMR' if rating is not None else 'Unplaced'
         host = ' · Can Host' if player['user_id'] in hosts else ''
-        lines.append(f"{position}. {_safe(player['name'])} — {mmr}{host}")
+        lines.append(f"`{position}.` {_safe(player['name'])} — {mmr}{host}")
     if state['state'] == 'full' and state.get('vote_deadline'):
         lines.append(f"Format vote ends <t:{state['vote_deadline']}:R>.")
     return '\n'.join(lines)
@@ -41,18 +41,29 @@ def _lineup(state):
 
 def _teams(state, submission_channel_id, table_command='table'):
     players = {row['user_id']: row for row in state['players']}
+    snapshot = state.get('team_mmr') or {}
     size = state['team_size']
-    saved = state.get('state') in ('playing','closed')
-    title = 'Saved room' if saved else 'Mogi teams'
-    lines = [f"**{title} · {FORMAT_NAMES[size]}**"]
+    placement_mmr = state.get('unplaced_mmr')
+    lines = [f"`Mogi Teams` · {FORMAT_NAMES[size]}"]
     scores = []
+    uses_placement_estimate = False
     for index, team in enumerate(state['teams'], 1):
         names = [players[uid]['name'] for uid in team]
+        ratings = [snapshot.get(uid, players[uid].get('mmr')) for uid in team]
         if size == 1:
-            lines.append(f"{index}. {_safe(names[0])}")
+            rating = ratings[0]
+            label = f'{rating} MMR' if rating is not None else 'Unplaced'
+        elif None in ratings and placement_mmr is None:
+            label = 'Average MMR unavailable'
         else:
-            lines.append(f"Team {index}: "+' / '.join(_safe(name) for name in names))
+            uses_placement_estimate |= None in ratings
+            average = sum(placement_mmr if rating is None else rating for rating in ratings) / len(ratings)
+            display_average = f'{average:.2f}'.rstrip('0').rstrip('.')
+            label = f'{display_average} average MMR'
+        lines.append(f"`{index}.` "+' / '.join(_safe(name) for name in names)+f' — {label}')
         scores.extend((name, 0) for name in names)
+    if uses_placement_estimate:
+        lines.append(f'Team averages count unplaced players at {placement_mmr} MMR (placement estimate).')
     if state.get('state') == 'playing':
         lines.append('This room is still racing. Use the saved roster to report its results.')
     elif state.get('state') == 'closed':
@@ -64,7 +75,7 @@ def _teams(state, submission_channel_id, table_command='table'):
             label = ', '.join(volunteers[:3])
             more = f' and {len(volunteers)-3} more (see Lineup)' if len(volunteers)>3 else ''
             lines.append('Host volunteers: '+label+more+'.')
-        lines.append('Choose a host from the starters. Host, share the room code in this channel.')
+        lines.append('Choose a host from the first 12 players. Host, share the room code in this channel.')
     # Use JSON to preserve exact registered names, including whitespace and quotes.
     # Escape every backtick in the JSON text to keep arbitrary names in the code block.
     template = json.dumps(scores, ensure_ascii=False, separators=(',', ':'))
@@ -128,17 +139,28 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
     if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild_id:
         raise LabError('Mogi queue destination must be a text channel in the configured Lounge guild.')
-    if kind == 'warning':
-        targets = await asyncio.to_thread(queues.warning_targets, state)
-        if not targets:
-            return None
-        users, mentions = _user_mentions(targets)
-        mogi = 'v2mogi' if table_command == 'v2table' else 'mogi'
-        message = await channel.send(
-            f"{users} — still waiting for the mogi? "
-            f"Use `/{mogi} touch` within five minutes to keep your spot.",
-            allowed_mentions=mentions,
-        )
+    if kind == 'reminder':
+        if not await asyncio.to_thread(queues.reminder_current,state):
+            return 0
+        player, mentions = _user_mentions([state['user_id']])
+        message = await channel.send(f"{player} Post in this channel to keep your spot in the mogi. "
+                                     f"Your spot expires <t:{state['idle_deadline']}:R>.", allowed_mentions=mentions)
+        return message.id
+    if kind == 'inactive':
+        player, mentions = _user_mentions([state['user_id']])
+        text = f"{player} has been removed due to inactivity"
+        if await asyncio.to_thread(queues.rejoined_after_inactivity,state):
+            text += ' from their previous spot. They have already rejoined.'
+        message = await channel.send(text, allowed_mentions=mentions)
+        return message.id
+    if kind == 'threshold':
+        if not await asyncio.to_thread(queues.threshold_current, state):
+            return 0  # A change in the lineup superseded this notice.
+        needed = state['needed']
+        ping = channel.permissions_for(channel.guild.me).mention_everyone
+        body = f'@here +{needed}' if ping else f'+{needed} — spots open'
+        mentions = discord.AllowedMentions(everyone=ping, users=False, roles=False, replied_user=False)
+        message = await channel.send(body, allowed_mentions=mentions)
         return message.id
     if kind == 'closed':
         what = 'racing room' if state['was_playing'] else 'queue'
@@ -161,10 +183,10 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
         if state['vote_deadline'] is None:
             raise LabError('Mogi vote deadline is missing.')
         names, mentions = _player_mentions(state['players'])
-        vote_command = 'v2mogi' if table_command == 'v2table' else 'mogi'
+        vote_command = 'v2mogi vote' if table_command == 'v2table' else 'vote'
         text = (f"**The mogi is full.** {names}\n"
                 f"Vote for a format before <t:{state['vote_deadline']}:t>. "
-                f"Only the 12 starters can vote. Use the buttons or `/{vote_command} vote`.")
+                f"Only the 12 queued players can vote. Use the buttons or `/{vote_command}`.")
         options = {}
         if state['vote_deadline'] > time.time():
             options['view'] = VoteButtons(queues, guild_id, state, restricted)
@@ -176,9 +198,11 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
 
 
 def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name='mogi'):
-    """Register a guild-scoped command group plus familiar queue shortcuts."""
+    """Register flat guild commands in production and a namespaced group in the lab."""
     group = discord.SlashCommandGroup(name, 'Organize Lounge mogis', guild_ids=[guild_id])
-    table_command = 'v2table' if name == 'v2mogi' else 'table'
+    lab = name != 'mogi'
+    command_prefix = f'{name} ' if lab else ''
+    table_command = 'v2table' if lab else 'table'
 
     async def authorize(ctx, manage=False):
         if ctx.guild_id != guild_id or ctx.channel_id not in routes:
@@ -207,9 +231,9 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         await ctx.followup.send(text, ephemeral=not public,
                                 allowed_mentions=mentions or discord.AllowedMentions.none(), **options)
 
-    async def announce(ctx, text, fallback):
+    async def announce(ctx, text, fallback, **options):
         try:
-            await ctx.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            await ctx.channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **options)
         except discord.HTTPException:
             return await send(ctx, fallback)
         with suppress(discord.HTTPException):
@@ -241,8 +265,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         state = await execute(ctx, queues.start, ctx.author.id, format_size, public=True)
         if state is not None:
             await send(ctx, f"**Mogi started.** Use **Can** or **Can Host** to take a spot. "
-                            f"Use `/{name} touch` if you’re still waiting after a while. "
-                            "The format vote opens at 12 starters.", public=True, view=queue_buttons(state))
+                            "The format vote opens at 12 players.", public=True, view=queue_buttons(state))
 
     async def join(ctx, *, expected_queue_id=None, can_host=False, component=False):
         # Keep errors private, but announce a committed can in the queue channel.
@@ -270,22 +293,29 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         else:
             standby = len(players)-ROOM_SIZE
             text = f"{player_name} has joined the standby list{host_note} -- {standby} waiting"
-        drop_command = '/d' if name=='mogi' else f'/{name} drop'
+        drop_command = f'/{command_prefix}drop' if lab else '/d'
         text += f"\nYou can `{drop_command}` in {DROP_DELAY_SECONDS} seconds."
-        await announce(ctx, text, 'You’re queued, but I could not post the announcement.')
+        options = {'view':queue_buttons(state)} if state.get('auto_started') else {}
+        await announce(ctx, text, 'You’re queued, but I could not post the announcement.', **options)
 
     async def drop(ctx, *, expected_queue_id=None, component=False):
         kwargs = {'expected_queue_id':expected_queue_id} if expected_queue_id is not None else {}
         state = await execute(ctx, queues.drop, ctx.author.id,component=component,**kwargs)
         if state is not None:
-            await announce(ctx, 'Dropped from the mogi. '+_queue_change(state),
-                           'You dropped, but I could not post the announcement.')
+            player_name = _safe(state['dropped']['name'])
+            count = min(len(state['players']), ROOM_SIZE)
+            unit = 'player' if count==1 else 'players'
+            join_command = f'/{command_prefix}can' if lab else '/c'
+            text = (f"{player_name} has dropped from the mogi -- {count} {unit}\n"
+                    f"You can `{join_command}` in {REJOIN_DELAY_SECONDS} seconds.")
+            await announce(ctx, text,
+                           f'You dropped and can rejoin in {REJOIN_DELAY_SECONDS} seconds, but I could not post the announcement.')
 
     def _queue_change(state):
         starters = min(len(state['players']), ROOM_SIZE)
         standby = max(0, len(state['players'])-ROOM_SIZE)
         tail = (f' ({standby} standby)' if standby else '')
-        note = f"{starters}/{ROOM_SIZE} starters{tail}."
+        note = f"{starters}/{ROOM_SIZE} players{tail}."
         if state.get('promoted'):
             note += f" <@{state['promoted']}> moved up from standby."
         if state.get('reopened'):
@@ -300,18 +330,17 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         kwargs = {'expected_queue_id':expected_queue_id} if expected_queue_id is not None else {}
         state = await execute(ctx, queues.lineup,component=component,**kwargs)
         if state is not None:
-            await send(ctx, _lineup(state))
+            text = _lineup(state)
+            await announce(ctx, text, text)
 
     @group.command(name='start', description='Open a queue in this channel')
     async def start_command(ctx: discord.ApplicationContext,
                             format_size: discord.Option(int, 'Fallback format: 1=FFA, 2=2v2, 3=3v3, 4=4v4', choices=[1,2,3,4])=2):
         await start(ctx, format_size)
 
-    @group.command(name='join', description='Can into the active mogi or its standby list')
+    @group.command(name='can', description='Can into the active mogi or start a queue')
     async def join_command(ctx: discord.ApplicationContext):
         await join(ctx)
-
-    group.command(name='can', description='Can into the active mogi or its standby list')(join_command.callback)
 
     @group.command(name='canhost', description='Can and volunteer to host, or volunteer from your current spot')
     async def can_host_command(ctx: discord.ApplicationContext):
@@ -330,15 +359,9 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             await asyncio.to_thread(queues.drop_all,tuple(routes),ctx.author.id)
         except LabError as error:
             return await send(ctx,str(error))
-        await send(ctx,'You left your active mogi queue.')
+        await send(ctx,f'You left your active mogi queue. You can rejoin in {REJOIN_DELAY_SECONDS} seconds.')
 
-    @group.command(name='touch', description='Check in to keep your waiting spot')
-    async def touch_command(ctx: discord.ApplicationContext):
-        state = await execute(ctx, queues.touch, ctx.author.id)
-        if state is not None:
-            await send(ctx, "Checked in. Your place in line is unchanged.")
-
-    @group.command(name='lineup', description='Show starters, standby players and current MMR')
+    @group.command(name='list', description='Show queued players, standby players and current MMR')
     async def lineup_command(ctx: discord.ApplicationContext):
         await lineup(ctx)
 
@@ -348,14 +371,14 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         if state is not None:
             await send(ctx, f"Removed <@{member.id}> from the mogi. "+_queue_change(state), public=True)
 
-    @group.command(name='notify', description='Ping up to 12 queued starters (Reporter or staff)')
+    @group.command(name='notify', description='Ping up to 12 queued players (Reporter or staff)')
     async def notify_command(ctx: discord.ApplicationContext,
-                             message: discord.Option(str, 'Optional message to starters', max_length=400)=''):
+                             message: discord.Option(str, 'Optional message to queued players', max_length=400)=''):
         state = await execute(ctx, queues.notify, manage=True, public=True)
         if state is not None:
             names, mentions = _player_mentions(state['players'])
             note = ': '+_safe(message) if message.strip() else ''
-            await send(ctx, f"Mogi starters · {names}{note}", public=True, mentions=mentions)
+            await send(ctx, f"Mogi players · {names}{note}", public=True, mentions=mentions)
 
     @group.command(name='end', description='Close this queue')
     async def end_command(ctx: discord.ApplicationContext):
@@ -368,7 +391,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             return await send(ctx, str(error))
         await send(ctx, "Closed the mogi. Any results still use the normal Reporter submission.", public=True)
 
-    @group.command(name='esn', description='Open the next queue after race eight (Reporter or staff)')
+    @group.command(name='nextqueue', description='Open the next queue after race eight (Reporter or staff)')
     async def esn_command(ctx: discord.ApplicationContext,
                           race_eight_complete: discord.Option(bool, 'Confirm that at least eight races are complete')):
         if not await authorize(ctx, manage=True):
@@ -382,11 +405,11 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             state = await asyncio.to_thread(queues.esn, ctx.channel_id, ctx.author.id, current['id'])
         except LabError as error:
             return await send(ctx, str(error))
-        join_hint = '/can' if name == 'mogi' else f'/{name} can'
+        join_hint = f'/{command_prefix}can'
         summary = (f"**The next mogi is open.** Players not racing can use the buttons or `{join_hint}` to can.\n"
-                   f'The previous room is still racing. Its roster is saved under `/{name} room`. '
-                   'Its starters cannot join another queue until a Reporter or staff member runs '
-                   f'`/{name} finish`.')
+                   f'The previous room is still racing. Its roster is saved under `/{command_prefix}room`. '
+                   'Its players cannot join another queue until a Reporter or staff member runs '
+                   f'`/{command_prefix}finish`.')
         try:
             await ctx.channel.send(summary, allowed_mentions=discord.AllowedMentions.none(),view=queue_buttons(state))
         except discord.HTTPException:
@@ -470,7 +493,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             return await send(ctx, str(error))
         needed = state['needed']
         noun = 'player' if needed == 1 else 'players'
-        join_hint = '/can' if name == 'mogi' else f'/{name} can'
+        join_hint = f'/{command_prefix}can'
         mentions = discord.AllowedMentions(everyone=False, users=False, roles=[role], replied_user=False)
         try:
             await ctx.channel.send(f"<@&{role.id}> The mogi needs **{needed} more {noun}**. "
@@ -500,7 +523,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
                      f"{' · full' if row['state']=='full' else ''}" for row in states]
             await send(ctx, '\n'.join(lines))
 
-    @group.command(name='list', description='Summarize active queues in Lounge channels you can view')
+    @group.command(name='queues', description='Summarize active queues in Lounge channels you can view')
     async def list_command(ctx: discord.ApplicationContext):
         await active_list(ctx)
 
@@ -521,7 +544,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         tally = '\n'.join(f"{label}: {counts[size]}" for size,label in FORMAT_NAMES.items())
         await send(ctx,f"**Mogi format vote**\n{tally}\nVote closes <t:{state['vote_deadline']}:R>.")
 
-    @group.command(name='vote', description='Vote for the format once 12 starters are queued')
+    @group.command(name='vote', description='Vote for the format once 12 players are queued')
     async def vote_command(ctx: discord.ApplicationContext,
                            format_size: discord.Option(int, '1=FFA, 2=2v2, 3=3v3, 4=4v4', choices=[1,2,3,4])):
         state = await execute(ctx, queues.vote, ctx.author.id, format_size)
@@ -535,30 +558,34 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             if not state.get('teams'):
                 return await send(ctx, 'Teams will appear once the format vote closes.')
             text, options = _teams(state, routes[ctx.channel_id]['submission_channel_id'], table_command)
-            await send(ctx, text, **options)
+            await announce(ctx, text, 'The teams are ready, but I could not post them in this channel.', **options)
 
-    bot.add_application_command(group)
-    commands = [group]
-    if name == 'mogi':
-        aliases = (
-            (('start',), start_command),
-            (('can','c'), join_command),
-            (('canhost','ch'), can_host_command),
-            (('drop','d'), drop_command),
-            (('dropall','da'), drop_all_command),
-            (('list','l','s','lu','lineup','mmrlu','lrlu'), lineup_command),
-            (('mogilist','ml'), list_command),
-            (('mogilistlineup','mllu'), lineups_command),
-            (('votes',), votes_command),
-            (('teams',), teams_command),
-            (('end',), end_command),
-            (('esn',), esn_command),
-            (('p','next'), recruit_command),
-            (('notify',), notify_command),
-            (('remove','r'), remove_command),
-        )
-        for names, source in aliases:
-            for alias in names:
-                commands.append(bot.slash_command(name=alias, description=source.description,
-                                                  guild_ids=[guild_id])(source.callback))
+    if lab:
+        bot.add_application_command(group)
+        return [group]
+    aliases = (
+        (('start',), start_command),
+        (('can','c'), join_command),
+        (('canhost','ch'), can_host_command),
+        (('drop','d'), drop_command),
+        (('dropall','da'), drop_all_command),
+        (('list','l'), lineup_command),
+        (('queues','ml'), list_command),
+        (('lineups','mllu'), lineups_command),
+        (('vote',), vote_command),
+        (('votes',), votes_command),
+        (('teams',), teams_command),
+        (('end',), end_command),
+        (('nextqueue','esn'), esn_command),
+        (('room',), room_command),
+        (('finish',), finish_command),
+        (('recruit','p'), recruit_command),
+        (('notify',), notify_command),
+        (('remove','r'), remove_command),
+    )
+    commands = []
+    for names, source in aliases:
+        for alias in names:
+            commands.append(bot.slash_command(name=alias, description=source.description,
+                                              guild_ids=[guild_id])(source.callback))
     return commands

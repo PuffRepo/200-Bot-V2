@@ -43,28 +43,79 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             disabled=await self.construct('production')
         with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
             enabled=await self.construct('production')
-        self.assertNotIn('mogi',disabled)
-        self.assertIn('table',disabled)
-        self.assertEqual(enabled-disabled,{'mogi','start','can','c','canhost','ch','drop','d','dropall','da','list','l','s','lu',
-            'lineup','mmrlu','lrlu','mogilist','ml','mogilistlineup','mllu','votes','teams','end','esn','p','next','notify','remove','r'})
-        mogi=next(c for c in self.built_bot.pending_application_commands if c.name=='mogi')
-        self.assertEqual({c.name for c in mogi.subcommands},
-                         {'start','join','can','canhost','drop','lineup','remove','notify','end','list','vote','teams','touch','votes','dropall','lineups','esn','room','finish','recruit'})
+        self.assertNotIn('mogi',disabled|enabled)
+        self.assertIn('table',disabled&enabled)
+        self.assertEqual(enabled-disabled,{'start','can','c','canhost','ch','drop','d','dropall','da',
+            'list','l','queues','ml','lineups','mllu','vote','votes','teams','end','nextqueue','esn','p',
+            'recruit','room','finish','notify','remove','r'})
+        self.assertTrue(self.built_bot.intents.guild_messages)
+        self.assertFalse(self.built_bot.intents.message_content)
+
+    async def test_guild_chat_keeps_waiting_seats_without_message_content(self):
+        from datetime import datetime,timezone
+        import discord
+
+        async def exercise(bot,runtime):
+            self.assertTrue(bot.intents.guild_messages)
+            self.assertFalse(bot.intents.message_content)
+            callback=bot.on_message
+            seen=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
+            queues=seen['queues']
+            guild=SimpleNamespace(id=runtime['guild_id'])
+            author=SimpleNamespace(id=123,bot=False,roles=[])
+            class Chat:
+                channel=SimpleNamespace(id=200)
+                webhook_id=None
+                type=discord.MessageType.default
+                created_at=datetime.fromtimestamp(1700000020,timezone.utc)
+                @property
+                def content(self):
+                    raise AssertionError('The bot must not read message content')
+            msg=Chat()
+            msg.guild=guild
+            msg.author=author
+            with patch.object(queues,'record_chat') as activity:
+                await callback(msg)
+                activity.assert_called_once_with(200,123,posted_at=1700000020)
+                activity.reset_mock()
+                msg.channel=SimpleNamespace(id=202)
+                await callback(msg)
+                msg.channel=SimpleNamespace(id=200)
+                msg.guild=SimpleNamespace(id=99)
+                await callback(msg)
+                msg.guild=guild
+                author.bot=True
+                await callback(msg)
+                author.bot=False
+                msg.webhook_id=456
+                await callback(msg)
+                msg.webhook_id=None
+                author.roles=[SimpleNamespace(id=runtime['roles']['loungeless'])]
+                await callback(msg)
+                author.roles=[]
+                msg.type=discord.MessageType.pins_add
+                await callback(msg)
+                activity.assert_not_called()
+                msg.type=discord.MessageType.reply
+                await callback(msg)
+                activity.assert_called_once_with(200,123,posted_at=1700000020)
+
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+            await self.construct('production',exercise)
 
     async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
         async def exercise(bot,runtime):
             commands={c.name:c for c in bot.pending_application_commands}
-            group=commands['mogi']
-            handlers={c.name:c for c in group.subcommands}
-            for alias, handler in [('d','drop'),('l','lineup'),('s','lineup'),('ml','list'),
-                                   ('mllu','lineups'),('da','dropall'),('votes','votes'),('r','remove')]:
-                self.assertIs(commands[alias].callback,handlers[handler].callback)
+            for alias, handler in [('c','can'),('ch','canhost'),('d','drop'),('l','list'),
+                                   ('ml','queues'),('mllu','lineups'),('da','dropall'),
+                                   ('esn','nextqueue'),('p','recruit'),('r','remove')]:
+                self.assertIs(commands[alias].callback,commands[handler].callback)
             actor=SimpleNamespace(id=101,roles=[],guild_permissions=SimpleNamespace(manage_guild=False))
             guild=SimpleNamespace(get_channel=lambda cid:SimpleNamespace(
                 permissions_for=lambda _:SimpleNamespace(view_channel=cid==200)))
             ctx=SimpleNamespace(author=actor,guild=guild,guild_id=runtime['guild_id'],channel_id=200,
                 respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
-            callback=handlers['join'].callback
+            callback=commands['can'].callback
             join=dict(zip(callback.__code__.co_freevars,(x.cell_contents for x in callback.__closure__)))['join']
             queues=dict(zip(join.__code__.co_freevars,(x.cell_contents for x in join.__closure__)))['queues']
             with queues.store.connect() as db:

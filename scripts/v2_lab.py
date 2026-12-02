@@ -4,6 +4,7 @@ import asyncio
 import getpass
 from io import BytesIO
 import os
+import sqlite3
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -48,7 +49,6 @@ async def serve_lab(token: str, runtime=None) -> int:
     DEBUG_CHANNEL_ID=runtime['channels']['debug'] if runtime else globals()['DEBUG_CHANNEL_ID']
     database=Path(runtime['database_path']) if runtime else Path(os.environ.get('V2_LAB_DB','lab-v2.sqlite3'))
     if production and database.exists():
-        import sqlite3
         from contextlib import closing
         with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)) as db:
             from v2.registry_import import require_completed_transition
@@ -73,8 +73,10 @@ async def serve_lab(token: str, runtime=None) -> int:
     reporter_role = str(runtime['roles']['reporter']) if runtime else os.environ.get("V2_LAB_REPORTER_ROLE_ID", "")
     if reporter_role and (not reporter_role.isdecimal() or int(reporter_role)<1):
         raise ValueError("V2_LAB_REPORTER_ROLE_ID must be a positive numeric role ID.")
+    mogi_enabled = os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED') == '1'
     intents = discord.Intents.none()
     intents.guilds = True
+    intents.guild_messages = mogi_enabled
     bot = discord.Bot(
         intents=intents,
         debug_guilds=[LAB_GUILD_ID],
@@ -936,10 +938,10 @@ async def serve_lab(token: str, runtime=None) -> int:
 
     mogi_commands=[]
     mogi_routes={}
-    if os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED')=='1':
+    if mogi_enabled:
         from v2.mogi_queue import MogiQueues
         from v2.mogi_discord import register_mogi, publish_mogi_update
-        queues=MogiQueues(store)
+        queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'])
         if production:
             selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
             names={name.strip() for name in selected.split(',')}
@@ -964,17 +966,34 @@ async def serve_lab(token: str, runtime=None) -> int:
             mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,restricted,manage_mogi,
                                          name=command_name('v2mogi'))
 
+            @bot.event
+            async def on_message(message: discord.Message):
+                if (message.guild is None or message.guild.id != LAB_GUILD_ID
+                        or message.channel.id not in mogi_routes or message.author.bot
+                        or message.webhook_id is not None
+                        or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+                        or (runtime and (not hasattr(message.author,'roles') or restricted(message.author)))):
+                    return
+                # A Discord event's timestamp is enough; message text is never needed.
+                try:
+                    await asyncio.to_thread(queues.record_chat, message.channel.id, message.author.id,
+                                            posted_at=message.created_at.timestamp())
+                except sqlite3.Error as error:
+                    print(f'MOGI QUEUE: chat check-in failed ({type(error).__name__}).',flush=True)
+
     async def mogi_maintenance():
         retries={}
         async def deliver(kind,state):
-            revision={'full':state['vote_round'],'teams':state['team_revision']}.get(kind)
+            revision_fields={'full':('vote_round',),'teams':('team_revision',),'threshold':('needed',),
+                             'inactive':('removal_id',),'reminder':('user_id','touched_at')}
+            revision=tuple(state[f] for f in revision_fields.get(kind,()))
             key=(kind,state['id'],revision)
             if retries.get(key,0)>asyncio.get_running_loop().time():
                 return
             try:
                 message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
                                                           restricted=restricted,table_command=command_name('v2table')),timeout=10)
-                if message_id is not None:
+                if message_id is not None:  # 0 acknowledges a superseded notice without a post.
                     await asyncio.to_thread(queues.mark_delivered,state,kind)
                 retries.pop(key,None)
             except Exception as error:
