@@ -27,8 +27,20 @@ def font(size, mono=False, bold=False, italic=False):
     else:
         candidates=('C:/Windows/Fonts/arial.ttf','/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
     for path in candidates:
-        if Path(path).is_file():return ImageFont.truetype(path,size)
-    return ImageFont.load_default()
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path,size)
+            except OSError:
+                continue
+    # Minimal deployments may ship no system fonts. Keep the requested size
+    # with the same bundled font used for Latin player names.
+    try:
+        fallback=ImageFont.truetype(ROOT/'fonts'/'NotoSans.ttf',size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+    if bold:
+        fallback.set_variation_by_name('Bold')
+    return fallback
 
 def fit_text(draw, value, size, available, mono=False, bold=False):
     f=font(size,mono,bold)
