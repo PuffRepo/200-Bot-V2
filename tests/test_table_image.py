@@ -1,11 +1,37 @@
 import unittest
 from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
 from PIL import Image
-from v2.table_image import render_table, render_results_local as render_results, results_layout, results_date
+from v2.table_image import ROOT, font, render_table, render_results_local as render_results, results_layout, results_date
 from v2.rating import calculate_table
 from v2.lab_ratings import POLICY_PATH
 from v2.season_policy import load_policy
 class TableImageTest(unittest.TestCase):
+    def test_bundled_fonts_keep_requested_text_sizes_without_system_fonts(self):
+        bundled = ROOT / 'fonts'
+        is_file = Path.is_file
+
+        def without_system_fonts(path):
+            if path.suffix.lower() in ('.ttf', '.otf', '.ttc') and path.resolve().parent != bundled:
+                return False
+            return is_file(path)
+
+        with patch.object(Path, 'is_file', without_system_fonts):
+            for style in ({}, {'mono':True}, {'bold':True}, {'bold':True, 'italic':True}):
+                with self.subTest(style=style):
+                    small, large = [font(size, **style) for size in (18, 40)]
+                    self.assertEqual((small.size, large.size), (18, 40))
+                    self.assertEqual(Path(large.path).resolve().parent, bundled)
+                    self.assertGreater(large.getlength('Place 123'), 2 * small.getlength('Place 123'))
+
+            rows = [{'name':f'LAB{i:02d}'} for i in range(1, 13)]
+            raw = ' '.join(f"{row['name']} 82" for row in rows)
+            png = render_results(1, 3, 'tier-all', raw, rows, date_text='200 Lounge Test')
+            with Image.open(BytesIO(png)) as image:
+                heading = image.crop((300, 0, 880, 55)).getbbox()
+                self.assertGreater(heading[3] - heading[1], 17)
+
     def test_all_five_formats_render_exact_input_without_network(self):
         p=load_policy(POLICY_PATH)
         for fmt in (1,2,3,4,6):
