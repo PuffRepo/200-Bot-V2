@@ -21,8 +21,8 @@ class MogiQueueTest(unittest.TestCase):
         self.now=100000
         self.queues=self.make_queue()
 
-    def make_queue(self):
-        return MogiQueues(self.store,clock=lambda:self.now,shuffle=lambda roster:roster.reverse())
+    def make_queue(self, **options):
+        return MogiQueues(self.store,clock=lambda:self.now,shuffle=lambda roster:roster.reverse(),**options)
 
     def fill(self, default=2, count=12):
         started=self.queues.start(10,1,default)
@@ -258,6 +258,51 @@ class MogiQueueTest(unittest.TestCase):
         substituted=self.queues.remove(10,1)
         self.assertEqual(substituted['teams'],[[13 if uid==1 else uid for uid in team] for team in saved['teams']])
         self.assertEqual(substituted['team_mmr'],{uid:mmr for uid,mmr in saved['team_mmr'].items() if uid!=1}|{13:9600})
+
+    def test_random_draw_ignores_balance_and_preserves_saved_teams_after_mode_change(self):
+        self.queues=self.make_queue(team_draw='random')
+        queued=self.fill(count=13)
+        baseline=self.queues.unplaced_mmr
+        ratings={uid:8000 if uid<=6 else 3000 for uid in range(1,12)}
+        with self.store.connect() as db:
+            db.executemany('INSERT INTO season_ratings VALUES (?,?,?,0)',
+                           [(queued['season'],uid,mmr) for uid,mmr in ratings.items()]
+                           + [(queued['season'],13,9500)])
+        self.now+=60
+        [(kind,saved)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'teams')
+        # The injected shuffle reverses the starting 12. The ranked pairs are
+        # intentionally uneven; an MMR-balanced draw would split high and low.
+        self.assertEqual(saved['teams'],[[12,11],[10,9],[8,7],[6,5],[4,3],[2,1]])
+        self.assertEqual(saved['team_mmr'],ratings|{12:None})
+        self.assertEqual(saved['unplaced_mmr'],baseline)
+        self.assertEqual(saved['players'][-1]['user_id'],13)
+
+        self.queues.mark_delivered(saved,kind)
+        with self.store.connect() as db:
+            db.execute('UPDATE season_ratings SET mmr=9100 WHERE user_id=2')
+            db.execute('UPDATE season_ratings SET mmr=9600 WHERE user_id=13')
+        self.queues=self.make_queue(team_draw='balanced')
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        resumed=self.queues.teams(10)
+        self.assertEqual(resumed['teams'],saved['teams'])
+        self.assertEqual(resumed['team_mmr'],saved['team_mmr'])
+        self.assertEqual(resumed['players'][1]['mmr'],9100)
+        substituted=self.queues.remove(10,1)
+        self.assertEqual(substituted['teams'],saved['teams'][:-1]+[[2,13]])
+        self.assertEqual(substituted['team_mmr'],{uid:mmr for uid,mmr in saved['team_mmr'].items() if uid!=1}|{13:9600})
+
+    def test_ffa_shuffles_the_players_in_either_team_draw_mode(self):
+        for mode in ('balanced','random'):
+            with self.subTest(team_draw=mode):
+                self.queues=self.make_queue(team_draw=mode)
+                self.fill(default=1,count=13)
+                self.now+=60
+                self.queues.finalize_due([10])
+                state=self.queues.teams(10)
+                self.assertEqual(state['teams'],[[uid] for uid in range(12,0,-1)])
+                self.assertEqual(state['team_mmr'],dict.fromkeys(range(1,13)))
+                self.queues.end(10,18,privileged=True)
 
     def test_rating_snapshot_upgrade_preserves_an_existing_draw(self):
         original=self.draw_teams()

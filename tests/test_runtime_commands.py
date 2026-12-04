@@ -39,7 +39,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             return {c.name for c in bots[0].pending_application_commands}
 
     async def test_mogi_commands_are_opt_in_and_keep_the_table_command(self):
-        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0'}):
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0','LOUNGE_MOGI_TEAM_DRAW':'invalid'}):
             disabled=await self.construct('production')
         with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
             enabled=await self.construct('production')
@@ -50,6 +50,32 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             'recruit','room','finish','notify','remove','r'})
         self.assertTrue(self.built_bot.intents.guild_messages)
         self.assertFalse(self.built_bot.intents.message_content)
+
+    async def test_mogi_team_draw_environment_is_normalized_and_passed_to_queue(self):
+        from v2.mogi_queue import MogiQueues
+
+        for setting, expected in ((None,'balanced'),('  ','balanced'),(' BaLaNcEd ','balanced'),(' RANDOM ','random')):
+            with self.subTest(setting=setting), patch.dict(os.environ,{
+                'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all',
+                'LOUNGE_MOGI_TEAM_DRAW':setting or '',
+            }), patch('v2.mogi_queue.MogiQueues',wraps=MogiQueues) as create:
+                if setting is None:
+                    del os.environ['LOUNGE_MOGI_TEAM_DRAW']
+                await self.construct('production')
+                create.assert_called_once()
+                self.assertEqual(create.call_args.kwargs['team_draw'],expected)
+
+    async def test_invalid_mogi_team_draw_stops_before_opening_the_database(self):
+        from v2.lab_store import LabError
+        with patch.object(sys,'path',[str(ROOT/'scripts'),*sys.path]):
+            from scripts.v2_lab import serve_lab
+
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_TEAM_DRAW':'shuffle'}), \
+                patch('scripts.v2_lab.LabStore') as create_store, patch('discord.Bot') as create_bot:
+            with self.assertRaisesRegex(LabError,r'LOUNGE_MOGI_TEAM_DRAW must be balanced or random'):
+                await serve_lab('NOT-A-REAL-TOKEN')
+            create_store.assert_not_called()
+            create_bot.assert_not_called()
 
     async def test_guild_chat_keeps_waiting_seats_without_message_content(self):
         from datetime import datetime,timezone
