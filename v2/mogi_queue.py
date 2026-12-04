@@ -15,6 +15,7 @@ CAPACITY = 15
 DROP_DELAY_SECONDS = 15
 REJOIN_DELAY_SECONDS = 15
 FORMATS = (1, 2, 3, 4)
+DEFAULT_TEAM_DRAW = 'balanced'
 VOTE_SECONDS = 60
 WARN_AFTER_SECONDS = 25 * 60
 WARNING_GRACE_SECONDS = 5 * 60
@@ -31,8 +32,16 @@ _EXPIRED_WAIT = '''EXISTS (SELECT 1 FROM mogi_inactivity_reminders r
                             AND r.touched_at=m.touched_at AND r.sent_at<=?)'''
 
 
+def parse_team_draw(value: str | None) -> str:
+    mode = (value or '').strip().casefold() or DEFAULT_TEAM_DRAW
+    if mode not in ('balanced', 'random'):
+        raise LabError('LOUNGE_MOGI_TEAM_DRAW must be balanced or random.')
+    return mode
+
+
 class MogiQueues:
-    def __init__(self, store, *, clock=time.time, shuffle=None, unplaced_mmr=None):
+    def __init__(self, store, *, clock=time.time, shuffle=None, unplaced_mmr=None, team_draw=DEFAULT_TEAM_DRAW):
+        self.team_draw = parse_team_draw(team_draw)
         self.store = store
         self.clock = clock
         self.shuffle = shuffle or random.SystemRandom().shuffle
@@ -600,8 +609,11 @@ class MogiQueues:
                     tied = [size for size in FORMATS if counts[size]==max(counts.values())]
                     winner = q['format_size'] if q['format_size'] in tied else tied[0]
                     self.shuffle(roster)
-                    effective = {uid:self.unplaced_mmr if mmr is None else mmr for uid,mmr in mmrs.items()}
-                    teams = balanced_teams(roster,winner,effective)
+                    if winner>1 and self.team_draw=='balanced':
+                        effective = {uid:self.unplaced_mmr if mmr is None else mmr for uid,mmr in mmrs.items()}
+                        teams = balanced_teams(roster,winner,effective)
+                    else:
+                        teams = [roster[index:index+winner] for index in range(0,len(roster),winner)]
                     snapshot = {'unplaced_mmr':self.unplaced_mmr,'mmr':mmrs}
                     db.execute("""UPDATE mogi_queues SET vote_deadline=NULL,team_size=?,teams=?,team_ratings=?,
                                   team_revision=team_revision+1 WHERE id=?""",

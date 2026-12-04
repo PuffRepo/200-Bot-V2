@@ -41,6 +41,10 @@ def valid_lab_guilds(guild_ids: set[int]) -> bool:
 
 
 async def serve_lab(token: str, runtime=None) -> int:
+    mogi_enabled = os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED') == '1'
+    if mogi_enabled:
+        from v2.mogi_queue import parse_team_draw
+        mogi_team_draw = parse_team_draw(os.environ.get('LOUNGE_MOGI_TEAM_DRAW'))
     if runtime is None and os.environ.get('V2_LAB_MEMBER_CONFIG'):
         runtime=load_runtime(os.environ['V2_LAB_MEMBER_CONFIG'],'lab')
     production=bool(runtime and runtime['mode']=='production')
@@ -73,7 +77,6 @@ async def serve_lab(token: str, runtime=None) -> int:
     reporter_role = str(runtime['roles']['reporter']) if runtime else os.environ.get("V2_LAB_REPORTER_ROLE_ID", "")
     if reporter_role and (not reporter_role.isdecimal() or int(reporter_role)<1):
         raise ValueError("V2_LAB_REPORTER_ROLE_ID must be a positive numeric role ID.")
-    mogi_enabled = os.environ.get('LOUNGE_MOGI_QUEUE_ENABLED') == '1'
     intents = discord.Intents.none()
     intents.guilds = True
     intents.guild_messages = mogi_enabled
@@ -941,7 +944,7 @@ async def serve_lab(token: str, runtime=None) -> int:
     if mogi_enabled:
         from v2.mogi_queue import MogiQueues
         from v2.mogi_discord import register_mogi, publish_mogi_update
-        queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'])
+        queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'],team_draw=mogi_team_draw)
         if production:
             selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
             names={name.strip() for name in selected.split(',')}
@@ -1088,6 +1091,8 @@ async def serve_lab(token: str, runtime=None) -> int:
             except Exception as error:print(f'Table #{table_id} publication pending ({type(error).__name__}); staff can use /v2publishretry.')
 
         print(f"{'Production' if production else 'Lab'} bot ready as {bot.user}. Try /{command_name('v2status')} in #{channel.name}; Ctrl+C stops it.")
+        if mogi_routes:
+            print(f'MOGI QUEUE: New team draws use {mogi_team_draw} mode.',flush=True)
         async def maintenance():
             while True:
                 await asyncio.sleep(60)
