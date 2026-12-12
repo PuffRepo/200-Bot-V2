@@ -11,6 +11,10 @@ class Role:
     def __init__(self,rid,position):self.id=rid;self.position=position;self.managed=False
     def __ge__(self,other):return self.position>=other.position
     def is_default(self):return self.id==1
+class DiscordFailure(Exception):
+    def __init__(self,status,code):
+        super().__init__(f'Discord error {status}/{code}')
+        self.status,self.code=status,code
 class Member:
     def __init__(self,guild,roles):self.id=101;self.guild=guild;self.roles=roles;self.nick=None;self.calls=[];self.fail=False
     @property
@@ -97,3 +101,96 @@ class MemberSyncTest(unittest.IsolatedAsyncioTestCase):
         self.member.edit=edit_and_requeue;self.sync.queue([101]);await self.sync.drain()
         with self.store.connect() as db:self.assertEqual(db.execute('SELECT pending FROM member_sync_jobs WHERE user_id=101').fetchone()[0],1)
         await self.sync.drain();self.assertIn(16,{r.id for r in self.member.roles});self.assertNotIn(15,{r.id for r in self.member.roles})
+
+    def transfer_fixture(self):
+        """Represent a transfer already committed before the Discord worker runs."""
+        with self.store.connect() as db:
+            db.execute('''CREATE TABLE account_transfers(id INTEGER PRIMARY KEY,old_user_id INTEGER UNIQUE,
+                new_user_id INTEGER,actor_id INTEGER,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                cleanup_pending INTEGER DEFAULT 1,cleanup_error TEXT)''')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('PRAGMA defer_foreign_keys=ON')
+            db.execute('UPDATE players SET user_id=102 WHERE user_id=101')
+            db.execute('UPDATE season_ratings SET user_id=102 WHERE user_id=101')
+            db.execute("INSERT INTO account_transfers(old_user_id,new_user_id,actor_id,reason) VALUES (101,102,999,'Account change')")
+            db.execute('INSERT INTO member_sync_jobs(user_id) VALUES (102)')
+        self.member.nick='Previous nickname'
+        self.member.roles=[self.roles[rid] for rid in (1,2,3,4,5,6,7,15,29)]
+        self.successor=Member(self.guild,[self.roles[1],self.roles[29]])
+        self.successor.id=102
+        self.fetched=[]
+        async def fetch(uid):
+            self.fetched.append(uid)
+            return {101:self.member,102:self.successor}[uid]
+        self.guild.fetch_member=fetch
+
+    def cleanup_state(self):
+        with self.store.connect() as db:
+            return tuple(db.execute('SELECT cleanup_pending,cleanup_error FROM account_transfers WHERE old_user_id=101').fetchone())
+
+    async def test_transfer_cleans_only_managed_access_before_syncing_destination(self):
+        self.transfer_fixture()
+        self.sync.queue([101])
+        self.assertEqual(await self.sync.drain(),[])
+        self.assertEqual(self.fetched,[101,102])
+        self.assertEqual(self.member.calls,[('remove',2),('remove',5),('remove',15)])
+        self.assertEqual(self.member.nick,'Previous nickname')
+        self.assertEqual({r.id for r in self.member.roles},{1,3,4,6,7,29})
+        self.assertEqual(self.successor.nick,'Player101')
+        self.assertEqual({r.id for r in self.successor.roles},{1,5,15,29})
+        self.assertEqual(self.cleanup_state(),(0,None))
+        self.sync.queue([101])
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute('SELECT pending FROM member_sync_jobs WHERE user_id=101').fetchone())
+            self.assertEqual(db.execute('SELECT pending FROM member_sync_jobs WHERE user_id=102').fetchone()[0],0)
+        await self.sync.drain()
+        self.assertEqual(self.fetched,[101,102])
+
+    async def test_transfer_retries_role_failure_before_granting_new_roles(self):
+        self.transfer_fixture()
+        remove=self.member.remove_roles
+        async def forbidden(role,**kwargs):
+            if role.id==5:raise DiscordFailure(403,50013)
+            await remove(role,**kwargs)
+        self.member.remove_roles=forbidden
+        self.assertEqual(await self.sync.drain(),[101])
+        self.assertEqual(self.member.calls,[('remove',2)])
+        self.assertEqual(self.successor.calls,[])
+        pending,error=self.cleanup_state()
+        self.assertEqual(pending,1)
+        self.assertIn('403/50013',error)
+        self.member.remove_roles=remove
+        self.assertEqual(await self.sync.drain(),[])
+        self.assertEqual(self.member.calls,[('remove',2),('remove',5),('remove',15)])
+        self.assertEqual(self.cleanup_state(),(0,None))
+        self.assertEqual(self.successor.nick,'Player101')
+
+    async def test_transfer_only_treats_unknown_member_as_absent(self):
+        self.transfer_fixture()
+        fetch=self.guild.fetch_member
+        code=10011
+        async def missing_old(uid):
+            if uid==101:raise DiscordFailure(404,code)
+            return await fetch(uid)
+        self.guild.fetch_member=missing_old
+        self.assertEqual(await self.sync.drain(),[101])
+        self.assertEqual(self.successor.calls,[])
+        self.assertEqual(self.cleanup_state()[0],1)
+        code=10007
+        self.assertEqual(await self.sync.drain(),[])
+        self.assertEqual(self.cleanup_state(),(0,None))
+        self.assertEqual(self.successor.nick,'Player101')
+
+    async def test_transfer_refuses_mismatched_member_and_still_registered_old_account(self):
+        self.transfer_fixture()
+        self.member.id=501
+        self.assertEqual(await self.sync.drain(),[101])
+        self.assertEqual(self.fetched,[101])
+        self.assertEqual(self.member.calls,[])
+        self.assertIn('does not match',self.cleanup_state()[1])
+        with self.store.connect() as db:
+            db.execute("INSERT INTO players(user_id,name,verified_by) VALUES (101,'Restored profile',999)")
+        self.assertEqual(await self.sync.drain(),[101])
+        self.assertEqual(self.fetched,[101])
+        self.assertEqual(self.successor.calls,[])
+        self.assertIn('still registered',self.cleanup_state()[1])
