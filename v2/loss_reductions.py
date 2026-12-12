@@ -4,6 +4,7 @@ import json
 import re
 from fractions import Fraction
 
+from v2.account_identity import same_player
 from v2.lab_store import LabError
 from v2.moderation import Moderation
 
@@ -37,7 +38,7 @@ class LossReductions:
         ratio = self.fraction(fraction)
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 128:
             raise LabError('Record a reason of 1–128 characters.')
-        if actor_id == user_id:
+        if same_player(db,actor_id,user_id):
             raise LabError('You cannot reduce your own loss.')
         season = self.moderation._ready(db, user_id)
         table = db.execute('SELECT * FROM tables WHERE id=?', (table_id,)).fetchone()

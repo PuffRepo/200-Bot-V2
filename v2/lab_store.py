@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 
+from v2.account_identity import is_retired, same_player
 from v2.launch_scope import ACTIVE_TIERS, ACTIVE_FORMATS
 
 class LabError(ValueError):
@@ -249,6 +250,9 @@ class LabStore:
     def request_verify(self, user_id: int, profile: str) -> int:
         value = str(mkc_id(profile))
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if is_retired(db,user_id):
+                raise LabError('This Discord account was retired after an account transfer. Use the current account.')
             if db.execute("SELECT 1 FROM players WHERE user_id=?", (user_id,)).fetchone():
                 raise LabError("This account is already verified.")
             if db.execute("SELECT 1 FROM players WHERE mkc_id=?", (int(value),)).fetchone():
@@ -261,6 +265,7 @@ class LabStore:
     def request_name(self, user_id: int, name: str) -> int:
         name = player_name(name)
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             if not db.execute("SELECT 1 FROM players WHERE user_id=?", (user_id,)).fetchone():
                 raise LabError("Verify before requesting a name change.")
             if db.execute("SELECT 1 FROM players WHERE name=?", (name,)).fetchone():
@@ -279,11 +284,13 @@ class LabStore:
             row = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if row is None or row['status'] != 'pending':
                 raise LabError("Request is missing or already reviewed.")
-            if row['user_id'] == reviewer_id:
+            if same_player(db,row['user_id'],reviewer_id):
                 raise LabError("A staff member cannot approve their own request.")
             if approve:
                 try:
                     if row['kind'] == 'verify':
+                        if is_retired(db,row['user_id']):
+                            raise LabError('This Discord account was retired after an account transfer. Reject this request.')
                         name = player_name(verified_name)
                         db.execute("INSERT INTO players(user_id,mkc_id,name,verified_by) VALUES (?,?,?,?)",
                                    (row['user_id'], int(row['value']), name, reviewer_id))
@@ -473,7 +480,7 @@ class LabStore:
             if flag is None or flag['status']!='open':
                 raise LabError('Dispute is missing or already resolved.')
             current=db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
-            if flag['season']!=current or reviewer_id in (flag['actor_id'],flag['reporter_id']):
+            if flag['season']!=current or any(same_player(db,reviewer_id,party) for party in (flag['actor_id'],flag['reporter_id'])):
                 raise LabError('A current-season dispute requires a reviewer independent of its reporter and flagger.')
             status='upheld' if uphold else 'cleared'
             db.execute('UPDATE table_flags SET status=?,reviewer_id=?,resolution=? WHERE id=?',

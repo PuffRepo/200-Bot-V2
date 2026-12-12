@@ -1,5 +1,6 @@
 """Restored strike and MMR penalty behavior with preserved seasonal accounting."""
 from datetime import datetime,timezone,timedelta
+from v2.account_identity import same_player
 from v2.lab_store import LabError
 
 class Moderation:
@@ -64,7 +65,7 @@ class Moderation:
             db.execute('BEGIN IMMEDIATE')
             strike=db.execute('SELECT * FROM strikes WHERE id=?',(strike_id,)).fetchone()
             if not strike:raise LabError('Strike ID not found.')
-            if strike['user_id']==actor_id:raise LabError('You cannot remove your own strike.')
+            if same_player(db,strike['user_id'],actor_id):raise LabError('You cannot remove your own strike.')
             season=self._ready(db,strike['user_id'])
             if strike['season']!=season:raise LabError('Cannot refund a previous-season strike into the new season.')
             created=datetime.fromisoformat(strike['created_at']).replace(tzinfo=timezone.utc)

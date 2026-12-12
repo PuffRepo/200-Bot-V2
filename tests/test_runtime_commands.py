@@ -460,11 +460,139 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
         await self.construct('production',exercise)
     async def test_lab_commands_construct_without_connection(self):
         commands=await self.construct('lab')
-        self.assertTrue({'v2table','v2swapscore','v2verify','v2unstrike','v2mmrdeduct','v2fixroles'}<=commands)
+        self.assertTrue({'v2table','v2swapscore','v2verify','v2unstrike','v2mmrdeduct','v2fixroles','v2change_discord_account'}<=commands)
     async def test_production_command_names_construct_without_connection(self):
         commands=await self.construct('production')
-        self.assertTrue({'table','swapscore','verify','unstrike','mmr_penalty','reduce_loss','stats','flag','set_country','fix_roles','strikes','mmr'}<=commands)
+        self.assertTrue({'table','swapscore','verify','unstrike','mmr_penalty','reduce_loss','stats','flag','set_country','fix_roles','strikes','mmr','change_discord_account'}<=commands)
         self.assertFalse(any(name.startswith('v2') for name in commands))
+
+    async def test_account_transfer_is_private_staff_only_and_rechecks_live_members(self):
+        import discord
+
+        async def exercise(bot,runtime):
+            command=next(c for c in bot.pending_application_commands if c.name=='change_discord_account')
+            options={option.name:option for option in command.options}
+            self.assertEqual(options['old_discord_id'].input_type,discord.SlashCommandOptionType.string)
+            self.assertEqual(options['new_account'].input_type,discord.SlashCommandOptionType.user)
+            self.assertTrue(options['reason'].required)
+            callback=command.callback
+            closure=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
+            store,members,transfers=(closure[key] for key in ('store','members','account_transfers'))
+            with store.connect() as db:
+                db.execute("INSERT INTO players(user_id,mkc_id,name,verified_by) VALUES(101,303,'Lounge Racer',999)")
+
+            guild_id=runtime['guild_id']
+            debug=runtime['channels']['debug']
+            staff_role=SimpleNamespace(id=runtime['roles']['staff'][0])
+            restriction_roles=[SimpleNamespace(id=runtime['roles'][key]) for key in ('loungeless','chat_restricted')]
+            actor=SimpleNamespace(id=999,roles=[staff_role],guild_permissions=SimpleNamespace(manage_guild=False))
+            guild=SimpleNamespace(id=guild_id,owner_id=400,me=SimpleNamespace(top_role=99))
+            old_member=SimpleNamespace(id=101,guild=guild,bot=False,top_role=1,roles=restriction_roles)
+            new_member=SimpleNamespace(id=202,guild=guild,bot=False,top_role=1,roles=[])
+            old_error=None
+
+            async def fetch_member(uid):
+                if uid==old_member.id:
+                    if old_error is not None:raise old_error
+                    return old_member
+                self.assertEqual(uid,new_member.id)
+                return new_member
+
+            guild.fetch_member=AsyncMock(side_effect=fetch_member)
+            ctx=SimpleNamespace(author=actor,guild_id=guild_id,channel_id=debug,
+                respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
+            interaction=SimpleNamespace(user=actor,guild_id=guild_id,channel_id=debug,
+                response=SimpleNamespace(send_message=AsyncMock(),defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),edit_original_response=AsyncMock())
+            explanation='Confirmed identity in staff ticket'
+
+            async def open_preview():
+                await callback(ctx,'101',new_member,explanation)
+
+            apply_transfer=transfers.apply
+            def apply_while_member_sync_paused(*args):
+                self.assertTrue(members.lock.locked())
+                return apply_transfer(*args)
+            async def drain_after_release():
+                self.assertFalse(members.lock.locked())
+
+            with patch.object(bot,'get_guild',return_value=guild),patch.object(members,'preflight',new_callable=AsyncMock), \
+                    patch.object(members,'drain',new_callable=AsyncMock,side_effect=drain_after_release) as drain, \
+                    patch.object(transfers,'apply',side_effect=apply_while_member_sync_paused) as apply:
+                ctx.channel_id=runtime['channels']['support']
+                await open_preview()
+                self.assertTrue(ctx.respond.call_args.kwargs['ephemeral'])
+                ctx.channel_id=debug
+                actor.roles=[SimpleNamespace(id=runtime['roles']['reporter'])]
+                await open_preview()
+                self.assertIn('Staff only',ctx.respond.call_args.args[0])
+                guild.fetch_member.assert_not_awaited()
+                actor.roles=[staff_role]
+
+                await open_preview()
+                self.assertIn('Loungeless, Chat Restricted',ctx.followup.send.call_args.args[0])
+                new_member.roles=restriction_roles
+                old_member.top_role=guild.me.top_role
+                await open_preview()
+                self.assertIn('cannot manage the old account',ctx.followup.send.call_args.args[0])
+                old_member.top_role=1
+                with store.connect() as db:
+                    db.execute("INSERT INTO member_restrictions(user_id,season,offenses) VALUES(101,'S9',1)")
+                await open_preview()
+                self.assertIn('stored restriction is inactive',ctx.followup.send.call_args.args[0])
+                with store.connect() as db:
+                    db.execute('DELETE FROM member_restrictions WHERE user_id=101')
+                await open_preview()
+                self.assertTrue(ctx.followup.send.call_args.kwargs['ephemeral'])
+                self.assertIn('both accounts belong to the same person',ctx.followup.send.call_args.args[0])
+                view=ctx.followup.send.call_args.kwargs['view']
+                self.addCleanup(view.stop)
+                self.assertEqual([child.label for child in view.children],['Confirm same player','Cancel'])
+
+                interaction.user=SimpleNamespace(id=998,roles=[staff_role],guild_permissions=actor.guild_permissions)
+                self.assertFalse(await view.interaction_check(interaction))
+                self.assertTrue(interaction.response.send_message.call_args.kwargs['ephemeral'])
+                interaction.user=actor
+                actor.roles=[]
+                self.assertFalse(await view.interaction_check(interaction))
+                actor.roles=[staff_role]
+                self.assertTrue(await view.interaction_check(interaction))
+                new_member.roles=restriction_roles[:1]
+                await view.children[0].callback(interaction)
+                self.assertIn('Chat Restricted',interaction.followup.send.call_args.args[0])
+                apply.assert_not_called()
+                await view.children[1].callback(interaction)
+                self.assertIn('canceled',interaction.edit_original_response.call_args.kwargs['content'])
+                apply.assert_not_called()
+
+                new_member.roles=restriction_roles
+                old_error=discord.NotFound(SimpleNamespace(status=404,reason='Not Found'),{'code':10004,'message':'Unknown Guild'})
+                await open_preview()
+                self.assertIn('Could not verify the old account',ctx.followup.send.call_args.args[0])
+                old_error=discord.NotFound(SimpleNamespace(status=404,reason='Not Found'),{'code':10007,'message':'Unknown Member'})
+                with store.connect() as db:
+                    db.execute("INSERT INTO member_restrictions(user_id,season,offenses,until_at) VALUES(101,'S9',1,datetime('now','+1 day'))")
+                new_member.roles=restriction_roles[1:]
+                await open_preview()
+                self.assertIn('Give the new account these restriction roles before transferring: Loungeless.',ctx.followup.send.call_args.args[0])
+                new_member.roles=restriction_roles
+                await open_preview()
+                view=ctx.followup.send.call_args.kwargs['view']
+                self.addCleanup(view.stop)
+                await view.children[0].callback(interaction)
+                apply.assert_called_once()
+                self.assertEqual(apply.call_args.args[:4],(101,202,999,explanation))
+                drain.assert_awaited_once()
+                result=interaction.edit_original_response.call_args.kwargs['content']
+                self.assertIn('Account transfer #',result)
+                self.assertIn('Pending: old account cleanup, new account role and nickname synchronization',result)
+                await view.children[0].callback(interaction)
+                apply.assert_called_once()
+                with store.connect() as db:
+                    self.assertEqual(db.execute('SELECT user_id FROM players').fetchone()[0],202)
+
+        await self.construct('production',exercise)
+
     async def test_real_member_options_and_new_ui_components(self):
         import discord
         await self.construct('lab')

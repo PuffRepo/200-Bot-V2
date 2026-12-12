@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 from v2.countries import CODES,country_code,player_countries
+from v2.account_identity import same_player
 from v2.lab_store import LabError
 
 NAMES=json.loads(Path(__file__).with_name('country_names.json').read_text(encoding='utf-8'))
@@ -55,7 +56,7 @@ class FlagRequests:
     def _preview(self,db,request_id,reviewer_id):
         row=db.execute("SELECT * FROM flag_requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
         if not row:raise LabError('Flag request is missing or already reviewed.')
-        if row['user_id']==reviewer_id:raise LabError('A different staff member must review your flag request.')
+        if same_player(db,row['user_id'],reviewer_id):raise LabError('A different staff member must review your flag request.')
         if not db.execute('SELECT 1 FROM players WHERE user_id=?',(row['user_id'],)).fetchone():raise LabError('Player is no longer registered.')
         row=dict(row);state=self._state(db,row['user_id'])
         stale=digest(state)!=row['base_digest']

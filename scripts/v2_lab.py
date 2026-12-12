@@ -22,6 +22,8 @@ from v2.review_ui import ReviewButtons,ActionView,ChoiceView,TextModal,original_
 from types import SimpleNamespace
 from v2.table_publication import TablePublisher
 from v2.moderation import Moderation
+from v2.account_identity import same_player
+from v2.account_transfer import AccountTransfers
 from v2.loss_reductions import LossReductions
 from v2.score_swaps import ScoreSwaps
 from v2.flag_requests import FlagRequests,country_choices,country_label
@@ -96,6 +98,7 @@ async def serve_lab(token: str, runtime=None) -> int:
     if runtime:results_channels={tier:item['results_channel_id'] for tier,item in runtime['tiers'].items()}
     publisher=TablePublisher(store,bot,LAB_GUILD_ID,results_channels)
     members=MemberSync(store,ratings,moderation,bot,runtime) if runtime else None
+    account_transfers=AccountTransfers(store) if members else None
     reductions=LossReductions(store)
     flag_requests=FlagRequests(store)
     score_swaps=ScoreSwaps(store)
@@ -194,11 +197,12 @@ async def serve_lab(token: str, runtime=None) -> int:
         await interaction.response.send_modal(modal)
 
     async def request_panel(request_id,reviewer_id,verified_name=''):
-        with store.connect() as db:row=db.execute("SELECT * FROM requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
-        if not row:raise LabError('Request is missing or already reviewed.')
+        with store.connect() as db:
+            row=db.execute("SELECT * FROM requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
+            if not row:raise LabError('Request is missing or already reviewed.')
+            if same_player(db,reviewer_id,row['user_id']):raise LabError('A different staff member must review this request.')
         row=dict(row)
         display_value=f"https://mkcentral.com/registry/players/profile?id={row['value']}" if row['kind']=='verify' else row['value']
-        if reviewer_id==row['user_id']:raise LabError('A different staff member must review this request.')
         mkc_country = ''
         flag_note = ''
         if row['kind'] == 'verify':
@@ -240,10 +244,12 @@ async def serve_lab(token: str, runtime=None) -> int:
         if value.startswith('flag:'):
             return await send_panel(interaction,await flag_request_panel(int(value.split(':',1)[1]),interaction.user.id))
         request_id=int(value)
-        with store.connect() as db:row=db.execute("SELECT kind,user_id FROM requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
-        if not row:raise LabError('Request is already resolved.')
+        with store.connect() as db:
+            row=db.execute("SELECT kind,user_id FROM requests WHERE id=? AND status='pending'",(request_id,)).fetchone()
+            if not row:raise LabError('Request is already resolved.')
+            if row['kind']=='verify' and same_player(db,row['user_id'],interaction.user.id):
+                raise LabError('A different staff member must verify you.')
         if row['kind']=='verify':
-            if row['user_id']==interaction.user.id:raise LabError('A different staff member must verify you.')
             async def open_name(i):
                 async def submit(j,values):await send_panel(j,await request_panel(request_id,j.user.id,values[0]))
                 await i.response.send_modal(TextModal('Verified Lounge name',[dict(label='Name checked by staff',max_length=32)],ui_staff,submit))
@@ -285,9 +291,11 @@ async def serve_lab(token: str, runtime=None) -> int:
         await ctx.send_modal(TextModal('Report table issue',[dict(label='Describe the issue',max_length=200)],authorized,submit))
 
     async def flag_panel(flag_id,reviewer_id,resolution_reason):
-        with store.connect() as db:row=db.execute("SELECT f.*,t.reporter_id FROM table_flags f JOIN tables t ON t.id=f.table_id WHERE f.id=? AND f.status='open'",(flag_id,)).fetchone()
-        if not row:raise LabError('Issue already resolved or missing.')
-        if reviewer_id in (row['actor_id'],row['reporter_id']):raise LabError('A reviewer independent of the reporter and flagger must resolve this issue.')
+        with store.connect() as db:
+            row=db.execute("SELECT f.*,t.reporter_id FROM table_flags f JOIN tables t ON t.id=f.table_id WHERE f.id=? AND f.status='open'",(flag_id,)).fetchone()
+            if not row:raise LabError('Issue already resolved or missing.')
+            if any(same_player(db,reviewer_id,party) for party in (row['actor_id'],row['reporter_id'])):
+                raise LabError('A reviewer independent of the reporter and flagger must resolve this issue.')
         preview={'digest':str(flag_id)+':'+row['status']+':'+resolution_reason,'content':f"Issue on table #{row['table_id']}: {row['reason']}\nResolution reason: {resolution_reason}\nChoose Uphold issue or Clear issue. Neither changes MMR. Upheld applied results still require a correction."}
         async def refresh():return (await flag_panel(flag_id,reviewer_id,resolution_reason))[0]
         async def approve(interaction,unused):
@@ -712,6 +720,118 @@ async def serve_lab(token: str, runtime=None) -> int:
         await ctx.defer(ephemeral=True)
         await ctx.followup.send(await sync_members([int(user_id) if user_id else ctx.author.id]),ephemeral=True)
 
+    @bot.slash_command(name=command_name('v2change_discord_account'),
+                       description='Move a registered Lounge player to their replacement Discord account',
+                       guild_ids=[LAB_GUILD_ID])
+    async def v2change_discord_account(
+        ctx:discord.ApplicationContext,
+        old_discord_id:discord.Option(str,'Old Discord user ID (Copy User ID)',max_length=24),
+        new_account:discord.Option(discord.Member,'Replacement account already in this server'),
+        reason:discord.Option(str,'Reason for the transfer',min_length=1,max_length=200),
+    ):
+        def transfer_staff(context):
+            return context.channel_id==DEBUG_CHANNEL_ID and staff(context)
+
+        if not transfer_staff(ctx):
+            return await ctx.respond('Staff only in the configured debug channel.',ephemeral=True)
+        if not account_transfers:
+            return await ctx.respond('Discord member synchronization must be configured for account transfers.',ephemeral=True)
+
+        text_id=old_discord_id.strip()
+        if not (text_id.isascii() and text_id.isdecimal() and len(text_id)<=19
+                and 0<int(text_id)<2**63):
+            return await ctx.respond('Enter the old account’s numeric Discord user ID.',ephemeral=True)
+        old_id,new_id,actor_id=int(text_id),new_account.id,ctx.author.id
+        await ctx.defer(ephemeral=True)
+
+        async def check_members(preview):
+            guild=bot.get_guild(LAB_GUILD_ID)
+            if guild is None:
+                raise LabError('The configured Lounge server is unavailable.')
+            await members.preflight()
+
+            async def fetch(uid,label,allow_absent=False):
+                try:
+                    member=await guild.fetch_member(uid)
+                except discord.HTTPException as error:
+                    if isinstance(error,discord.NotFound) and error.code==10007:
+                        if allow_absent:return None
+                        raise LabError('The new account must join the Lounge server first.') from error
+                    raise LabError(f'Could not verify the {label} account in Discord. Try again once member lookup works.') from error
+                if member.id!=uid or member.guild.id!=LAB_GUILD_ID or member.bot:
+                    raise LabError(f'The {label} account must be a human member of the configured Lounge server.')
+                if member.id==guild.owner_id or member.top_role>=guild.me.top_role:
+                    raise LabError(f'The bot cannot manage the {label} account under the current Discord role hierarchy.')
+                return member
+
+            new_member=await fetch(new_id,'new')
+            old_member=await fetch(old_id,'old',allow_absent=True)
+            roles=runtime['roles']
+            old_roles={role.id for role in old_member.roles} if old_member else set()
+            new_roles={role.id for role in new_member.roles}
+            requires_loungeless=preview['requires_loungeless']
+            if preview['managed_loungeless'] and not requires_loungeless and roles['loungeless'] in (old_roles|new_roles):
+                raise LabError('Discord shows Loungeless but the stored restriction is inactive. Reconcile the role with staff before transferring.')
+            required=[]
+            if (requires_loungeless or roles['loungeless'] in old_roles) and roles['loungeless'] not in new_roles:
+                required.append('Loungeless')
+            if roles['chat_restricted'] in old_roles and roles['chat_restricted'] not in new_roles:
+                required.append('Chat Restricted')
+            if required:
+                raise LabError('Give the new account these restriction roles before transferring: '+', '.join(required)+'.')
+
+        async def refresh():
+            result=await asyncio.to_thread(account_transfers.preview,old_id,new_id,actor_id,reason)
+            await check_members(result)
+            name=discord.utils.escape_markdown(discord.utils.escape_mentions(result['name']))
+            result['content']=(f'**Transfer {name} to a replacement Discord account?**\n'
+                f'Old Discord ID: `{old_id}`\nNew account: <@{new_id}> (`{new_id}`)\n'
+                'This keeps the player’s Lounge registration, history and penalties together. Unrelated Discord roles are not copied.\n'
+                'Confirm only after verifying both accounts belong to the same person and they control the new account. '
+                'Nothing has changed yet. This preview expires in five minutes.')
+            return result
+
+        def authorized(interaction):
+            return interaction.user.id==actor_id and transfer_staff(SimpleNamespace(
+                guild_id=interaction.guild_id,channel_id=interaction.channel_id,author=interaction.user))
+
+        async def approve(interaction,reviewed):
+            async with members.lock:
+                if not authorized(interaction):
+                    raise LabError('Only the authorized staff member who opened this preview can confirm.')
+                await check_members(reviewed)
+                transfer_id=await asyncio.to_thread(account_transfers.apply,old_id,new_id,actor_id,reason,reviewed['digest'])
+
+            prefix=f'Account transfer #{transfer_id} saved. '
+            retry=f' Staff can use /{command_name("v2fixroles")} to retry; do not transfer again.'
+            try:
+                await members.drain()
+                with store.connect() as db:
+                    cleanup=db.execute('SELECT cleanup_pending FROM account_transfers WHERE id=?',(transfer_id,)).fetchone()
+                    synced=db.execute('SELECT pending FROM member_sync_jobs WHERE user_id=?',(new_id,)).fetchone()
+            except Exception as error:
+                print(f'Account transfer #{transfer_id}: Discord synchronization status unavailable ({type(error).__name__}).',flush=True)
+                return prefix+'Discord cleanup and member synchronization status could not be verified.'+retry
+
+            pending=[]
+            if not cleanup or cleanup[0]:pending.append('old account cleanup')
+            if not synced or synced[0]:pending.append('new account role and nickname synchronization')
+            if pending:return prefix+'Pending: '+', '.join(pending)+'.'+retry
+            return prefix+'Old account cleanup and new account role and nickname synchronization completed.'
+
+        async def cancel(interaction):
+            if not authorized(interaction):
+                raise LabError('Only the authorized staff member who opened this preview can cancel.')
+            return 'Account transfer canceled. No changes made.'
+
+        try:
+            preview=await refresh()
+        except LabError as error:
+            return await reply_error(ctx,error)
+        view=ReviewButtons(actor_id,authorized,preview,refresh,approve,cancel,
+                           approve_label='Confirm same player',reject_label='Cancel')
+        await send_panel(ctx,(preview,view))
+
     @bot.slash_command(name=command_name("v2setname"),description="Staff override for a registered player name correction",guild_ids=[LAB_GUILD_ID])
     async def v2setname(ctx:discord.ApplicationContext,member:discord.Member,name:str):
         if not staff(ctx):return await ctx.respond('Staff permission required.',ephemeral=True)
@@ -1074,7 +1194,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                           v2mmrpreview, v2strikes, *([] if production else [v2seasonstart]), v2ratings,
                           v2ratingpreview, *([] if production else [v2fixturecase]),
                           v2tableflag, v2flagresolve, v2reversalrequest, v2reversalpreview,
-                          v2corrections, *(mogi_commands if mogi_routes else []), correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname],
+                          v2corrections, *(mogi_commands if mogi_routes else []), correct_table_message, report_table_message, v2publishretry, v2unstrike, v2mmr, v2mystrikes, v2fixroles, v2setname, v2change_discord_account],
                 method="individual",
                 guild_ids=[LAB_GUILD_ID],
                 delete_existing=True,
