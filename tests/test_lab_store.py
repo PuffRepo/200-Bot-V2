@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,6 +51,26 @@ class LabStoreTest(unittest.TestCase):
                              ['user_id','mkc_id','name','verified_by','verified_at'])
         with self.assertRaises(LabError):
             parse_scores(scores.replace('Second 82','Second 81'),2)
+
+    def test_wrong_submission_total_identifies_actual_expected_and_difference(self):
+        players = [(f'Player {i:02}', 82) for i in range(1,13)]
+        low = json.dumps([('Player 01',81), *players[1:]])
+        high = '\n'.join(f'{name}\t{score}' for name,score in [('Player 01',85), *players[1:]])
+        for raw, format_size, error in (
+            (low,1,r'983; expected 984 \(1 point short\)'),
+            (high,4,r'987; expected 984 \(3 points over\)'),
+        ):
+            with self.subTest(format_size=format_size), self.assertRaisesRegex(LabError,error):
+                self.db.submit_table(999,format_size,raw)
+        with self.db.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM tables').fetchone()[0],0)
+
+    def test_score_layout_and_individual_errors_are_separate_from_total(self):
+        good = [(f'Player {i:02}', 82) for i in range(1,13)]
+        malformed = (good[:11], [('Player 01',181), *good[1:]], [('Player 01',-1), *good[1:]])
+        for pairs, error in zip(malformed, ('12 name/score pairs','0 to 180','nonnegative whole numbers')):
+            with self.subTest(error=error), self.assertRaisesRegex(LabError,error):
+                parse_scores(json.dumps(pairs),2)
 
     def test_mmr_deduction_proposal_has_no_strike_or_rating_side_effect(self):
         req = self.db.request_verify(101, 'https://mkcentral.com/registry/players/profile?id=101')

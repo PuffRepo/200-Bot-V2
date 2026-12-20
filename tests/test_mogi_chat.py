@@ -71,7 +71,7 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         bot = discord.Bot(intents=discord.Intents.none())
         self.addAsyncCleanup(bot.close)
         commands = register_mogi_chat(bot, None, 3, {7: {}}, lambda m: m.banned,
-                                      lambda m: m.restricted, approved_phrases())
+                                      approved_phrases())
         self.assertEqual([command.name for command in commands], ['say', 's'])
         self.assertIs(commands[0].callback, commands[1].callback)
         autocomplete = commands[0].options[0].autocomplete
@@ -90,7 +90,7 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((choices[0].name, choices[0].value), expected)
         self.assertEqual(len(await autocomplete(SimpleNamespace(value=''))), 25)
 
-        [lab] = register_mogi_chat(bot, None, 3, {7: {}}, lambda m: m.banned, lambda m: m.restricted,
+        [lab] = register_mogi_chat(bot, None, 3, {7: {}}, lambda m: m.banned,
                                   approved_phrases('Good game, MW'), name='v2say', aliases=())
         self.assertEqual(lab.name, 'v2say')
         self.assertEqual(await lab.options[0].autocomplete(SimpleNamespace(value='Athens')), [])
@@ -98,7 +98,7 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         choices = await lab.options[0].autocomplete(SimpleNamespace(value=''))
         self.assertEqual([choice.value for choice in choices], ['Good game', 'MW'])
 
-    async def test_relay_only_approved_words_with_private_errors_and_per_player_cooldown(self):
+    async def test_relay_for_eligible_players_with_or_without_chat_restrictions(self):
         import discord
         from v2.mogi_chat import approved_phrases, register_mogi_chat
         from v2.track_codes import TRACKS_BY_CODE
@@ -108,21 +108,23 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         queues = SimpleNamespace(active_chat_name=Mock(return_value='**P** @everyone'), record_chat=Mock())
         now = 500
         command, alias = register_mogi_chat(bot, queues, 3, {7: {}}, lambda m: m.banned,
-                                            lambda m: m.restricted, approved_phrases(), clock=lambda: now)
+                                            approved_phrases(), clock=lambda: now)
         ctx = SimpleNamespace(guild_id=3, channel_id=7,
                               author=SimpleNamespace(id=1, restricted=True, banned=False),
                               respond=AsyncMock(), defer=AsyncMock(),
                               followup=SimpleNamespace(send=AsyncMock()), channel=SimpleNamespace(send=AsyncMock()))
         for bad in ('nice @everyone', 'nice MC', 'nіce', 'nIce https://example.com', 'Mount Wario'):
             await command.callback(ctx, bad)
-        for attr, value in (('restricted', False), ('banned', True)):
-            original = getattr(ctx.author, attr)
-            setattr(ctx.author, attr, value)
-            await command.callback(ctx, 'nice')
-            setattr(ctx.author, attr, original)
+        ctx.author.banned = True
+        await alias.callback(ctx, 'nice')
+        self.assertIn('Loungeless',ctx.respond.await_args.args[0])
+        ctx.author.banned = False
         ctx.channel_id = 8
         await command.callback(ctx, 'nice')
         ctx.channel_id = 7
+        ctx.guild_id = 4
+        await alias.callback(ctx, 'nice')
+        ctx.guild_id = 3
         queues.active_chat_name.assert_not_called()
         ctx.channel.send.assert_not_awaited()
         self.assertTrue(all(call.kwargs['ephemeral'] for call in ctx.respond.await_args_list))
@@ -146,6 +148,7 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.channel.send.await_count, 1)
         self.assertIn('Wait 10s', ctx.followup.send.await_args.args[0])
         ctx.author.id = 2
+        ctx.author.restricted = False
         await alias.callback(ctx, 'nice')
         self.assertEqual(ctx.channel.send.await_count, 2)
         self.assertTrue(ctx.channel.send.await_args.args[0].endswith(':** nice'))
@@ -156,6 +159,11 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.channel.send.await_count, 3)
         self.assertTrue(ctx.channel.send.await_args.args[0].endswith(':** bRR7'))
         self.assertEqual(ctx.channel.send.await_args.kwargs['embed'].title, '3DS Rainbow Road')
+        queues.active_chat_name.return_value = None
+        ctx.author.id = 3
+        await command.callback(ctx, 'nice')
+        self.assertIn('queued or playing',ctx.followup.send.await_args.args[0])
+        self.assertEqual(ctx.channel.send.await_count, 3)
 
     async def test_track_can_fall_back_to_plain_text_without_embed_links(self):
         import discord
@@ -164,8 +172,7 @@ class ApprovedPhraseTest(unittest.IsolatedAsyncioTestCase):
         bot = discord.Bot(intents=discord.Intents.none())
         self.addAsyncCleanup(bot.close)
         queues = SimpleNamespace(active_chat_name=Mock(return_value='Player'), record_chat=Mock())
-        command, _ = register_mogi_chat(bot, queues, 3, {7: {}}, lambda _: False,
-                                        lambda _: True, approved_phrases())
+        command, _ = register_mogi_chat(bot, queues, 3, {7: {}}, lambda _: False, approved_phrases())
         channel = SimpleNamespace(send=AsyncMock(), permissions_for=Mock(return_value=SimpleNamespace(embed_links=False)))
         ctx = SimpleNamespace(guild_id=3, channel_id=7, guild=SimpleNamespace(me=object()),
                               author=SimpleNamespace(id=1), channel=channel,

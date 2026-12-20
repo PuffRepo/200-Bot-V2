@@ -6,6 +6,7 @@ No legacy database is imported. All mutations are confined to the supplied file.
 import re
 import unicodedata
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing
 import json
 from datetime import datetime, timezone
@@ -58,6 +59,19 @@ def evidence_link(value: str) -> str:
     return value
 
 
+MAX_PLAYER_SCORE = 180
+TABLE_SCORE_TOTAL = 984
+
+
+def validate_score_total(scores: Iterable[int]) -> None:
+    total = sum(scores)
+    if total != TABLE_SCORE_TOTAL:
+        difference = abs(total - TABLE_SCORE_TOTAL)
+        unit = 'point' if difference == 1 else 'points'
+        direction = 'short' if total < TABLE_SCORE_TOTAL else 'over'
+        raise LabError(f'Scores add up to {total}; expected {TABLE_SCORE_TOTAL} ({difference} {unit} {direction}).')
+
+
 def parse_scores(raw: str, format_size: int) -> list[tuple[str, int]]:
     if format_size not in (1, 2, 3, 4, 6):
         raise LabError("Format must be 1, 2, 3, 4, or 6.")
@@ -89,13 +103,12 @@ def parse_scores(raw: str, format_size: int) -> list[tuple[str, int]]:
         if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
             raise LabError("Scores must be nonnegative whole numbers.")
         score = int(value)
-        if score > 180:
-            raise LabError("Individual scores may not exceed 180.")
+        if score > MAX_PLAYER_SCORE:
+            raise LabError(f"Individual scores must be from 0 to {MAX_PLAYER_SCORE} (entered {score}).")
         players.append((name, score))
     if len({name for name, _ in players}) != 12:
         raise LabError("Every player must appear exactly once.")
-    if sum(score for _, score in players) != 984:
-        raise LabError("The 12 scores must add up to 984.")
+    validate_score_total(score for _, score in players)
     return players
 
 

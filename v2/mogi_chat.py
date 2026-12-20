@@ -1,4 +1,4 @@
-"""Relay only approved phrases for chat-restricted Mogi participants."""
+"""Relay only approved phrases for eligible Mogi participants."""
 import asyncio
 from collections import OrderedDict
 import math
@@ -101,8 +101,8 @@ async def _send_phrase(ctx, label, phrase, track):
     return await ctx.channel.send(f'{content} — {track.name}', allowed_mentions=mentions)
 
 
-def register_mogi_chat(bot, queues, guild_id, routes, is_loungeless, chat_restricted,
-                       phrases, *, name='say', aliases=('s',), clock=time.monotonic):
+def register_mogi_chat(bot, queues, guild_id, routes, is_loungeless, phrases, *,
+                       name='say', aliases=('s',), clock=time.monotonic):
     recent = OrderedDict()
     search_index = _phrase_index(phrases)
 
@@ -114,9 +114,8 @@ def register_mogi_chat(bot, queues, guild_id, routes, is_loungeless, chat_restri
                                          autocomplete=autocomplete, max_length=PHRASE_LENGTH)):
         if ctx.guild_id != guild_id or ctx.channel_id not in routes:
             return await ctx.respond('Use this in your configured Lounge queue channel.', ephemeral=True)
-        if is_loungeless(ctx.author) or not chat_restricted(ctx.author):
-            return await ctx.respond('This command is for players with Restricted chat who can still play.',
-                                     ephemeral=True)
+        if is_loungeless(ctx.author):
+            return await ctx.respond('This command is unavailable while you are Loungeless.', ephemeral=True)
         value = phrase.strip()
         key = _canonical_key(value) if value.isascii() else None
         approved = phrases.get(key)
@@ -147,9 +146,9 @@ def register_mogi_chat(bot, queues, guild_id, routes, is_loungeless, chat_restri
             await asyncio.to_thread(queues.record_chat, ctx.channel_id, uid, posted_at=time.time())
         except sqlite3.Error as error:
             print(f'MOGI QUEUE: approved phrase check-in failed ({type(error).__name__}).', flush=True)
-            return await ctx.followup.send('Phrase sent. Use the private check-in to keep your spot.', ephemeral=True)
+            return await ctx.followup.send('Phrase sent, but I could not refresh your waiting spot.', ephemeral=True)
         await ctx.followup.send('Phrase sent.', ephemeral=True)
 
     return [bot.slash_command(name=command_name, guild_ids=[guild_id],
-                              description='Say an approved phrase in your mogi while chat restricted')(say)
+                              description='Say an approved phrase in your mogi')(say)
             for command_name in (name,*aliases)]

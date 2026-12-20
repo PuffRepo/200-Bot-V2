@@ -1,7 +1,7 @@
 """Pure S9 lab rating calculations. No Discord or database access."""
 import math
 from v2.launch_scope import ACTIVE_TIERS
-from v2.lab_store import LabError
+from v2.lab_store import LabError, MAX_PLAYER_SCORE, validate_score_total
 from v2.season_policy import rank_for_mmr
 
 PARAMETERS = {1:(63,19,2.1),2:(142,39,3.0000001),3:(288,59,3.1),
@@ -19,8 +19,9 @@ def calculate_table(policy, players, format_size, tier):
         raise LabError('A supported format and 12 players are required.')
     if len({p['user_id'] for p in players})!=12:
         raise LabError('Duplicate player identity.')
-    if any(type(p['score']) is not int or not 0<=p['score']<=180 for p in players) or sum(p['score'] for p in players)!=984:
-        raise LabError('Scores must be 0–180 and total 984.')
+    if any(type(p['score']) is not int or not 0<=p['score']<=MAX_PLAYER_SCORE for p in players):
+        raise LabError(f'Individual scores must be whole numbers from 0 to {MAX_PLAYER_SCORE}.')
+    validate_score_total(p['score'] for p in players)
     if any(p['mmr'] is not None and (type(p['mmr']) is not int or p['mmr']<1) for p in players):
         raise LabError('Established MMR must be at least 1.')
     special, other, power=PARAMETERS[format_size]
