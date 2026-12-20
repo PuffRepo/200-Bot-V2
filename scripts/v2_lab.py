@@ -1099,11 +1099,11 @@ async def serve_lab(token: str, runtime=None) -> int:
                 try:
                     phrases=approved_phrases(os.environ.get('LOUNGE_RESTRICTED_CHAT_PHRASES'))
                 except LabError as error:
-                    print(f'MOGI QUEUE: /say disabled; invalid LOUNGE_RESTRICTED_CHAT_PHRASES. {error}',flush=True)
+                    print(f'MOGI QUEUE: phrase commands disabled; invalid LOUNGE_RESTRICTED_CHAT_PHRASES. {error}',flush=True)
                 else:
-                    mogi_commands.append(register_mogi_chat(bot,queues,LAB_GUILD_ID,mogi_routes,
+                    mogi_commands.extend(register_mogi_chat(bot,queues,LAB_GUILD_ID,mogi_routes,
                                                             is_loungeless,is_chat_restricted,phrases,
-                                                            name=command_name('v2say')))
+                                                            name=command_name('v2say'),aliases=('s',) if production else ()))
 
             @bot.event
             async def on_message(message: discord.Message):

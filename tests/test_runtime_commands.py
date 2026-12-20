@@ -48,7 +48,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('table',disabled&enabled)
         self.assertEqual(enabled-disabled,{'start','can','c','canhost','ch','drop','d','dropall','da',
             'list','l','queues','ml','lineups','mllu','vote','votes','teams','end','nextqueue','esn','p',
-            'recruit','room','finish','notify','remove','r','checkin','say'})
+            'recruit','room','finish','notify','remove','r','checkin','say','s'})
         self.assertTrue(self.built_bot.intents.guild_messages)
         self.assertFalse(self.built_bot.intents.message_content)
 
