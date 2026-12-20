@@ -311,11 +311,11 @@ class MogiQueues:
         if user_id not in roster:
             raise LabError('That player is not in this queue.')
         starter = roster.index(user_id)<STARTERS
-        if starter and q['teams']:
-            if not operator:
-                raise LabError('Teams are set. Ask a Reporter or staff member to arrange a substitute.')
-            if len(roster)==STARTERS:
-                raise LabError('No standby is available. Have a substitute join the queue first, or close the mogi.')
+        # The first twelve spots lock as soon as the format vote opens.
+        if starter and q['state']=='full' and not operator:
+            raise LabError('The lineup is locked. Ask a Reporter or staff member to arrange a substitute.')
+        if starter and q['teams'] and len(roster)==STARTERS:
+            raise LabError('No standby is available. Have a substitute join the queue first, or close the mogi.')
         dropped = dict(db.execute('SELECT user_id,name FROM players WHERE user_id=?',(user_id,)).fetchone())
         if not operator:
             deadline=db.execute('SELECT drop_after FROM mogi_players WHERE queue_id=? AND user_id=?',
@@ -381,6 +381,19 @@ class MogiQueues:
             if changed:
                 db.execute('UPDATE mogi_queues SET activity=MAX(activity,?) WHERE id=?',(posted,q['id']))
             return bool(changed)
+
+    def checkin(self, channel_id, user_id):
+        """Renew the caller's existing, unexpired waiting spot without posting chat."""
+        with self._transaction() as (db, now):
+            q = self._queue(db,channel_id,allow_missing=True)
+            if q is None or q['state']!='open':
+                raise LabError('You do not have an open waiting spot in this queue.')
+            renewed = db.execute(f"""UPDATE mogi_players AS m SET touched_at=MAX(m.touched_at,?)
+                                      WHERE m.queue_id=? AND m.user_id=? AND NOT {_EXPIRED_WAIT}""",
+                                 (now,q['id'],user_id,now-WARNING_GRACE_SECONDS)).rowcount
+            if not renewed:
+                raise LabError('You do not have an unexpired waiting spot in this queue.')
+            db.execute('UPDATE mogi_queues SET activity=MAX(activity,?) WHERE id=?',(now,q['id']))
 
     def end(self, channel_id, user_id, privileged=False):
         with self._transaction() as (db, now):
@@ -477,6 +490,25 @@ class MogiQueues:
             return [self._state(db,r['id']) for r in db.execute(
                 "SELECT id,channel_id FROM mogi_queues WHERE state!='closed' AND season=? ORDER BY id",
                 (self._season(db),)) if r['channel_id'] in channels]
+
+    def active_chat_name(self, channel_id, user_id):
+        """Return the registered name only for a live seat in this channel."""
+        now = int(self.clock())
+        with self.store.connect() as db:
+            row = db.execute(f"""SELECT p.name FROM mogi_players m
+                       JOIN players p ON p.user_id=m.user_id
+                       JOIN mogi_queues q ON q.id=m.queue_id
+                       LEFT JOIN mogi_room_handoffs h ON h.queue_id=q.id
+                       WHERE m.user_id=? AND q.channel_id=?
+                         AND q.season=(SELECT value FROM lab_settings WHERE key='current_season')
+                         AND ((q.state='open' AND NOT {_EXPIRED_WAIT})
+                              OR (q.full_at>? AND (q.state='full' OR
+                                  (h.queue_id IS NOT NULL AND h.finished_at IS NULL AND
+                                   (SELECT COUNT(*) FROM mogi_players ahead
+                                    WHERE ahead.queue_id=q.id AND ahead.position<m.position)<?))))
+                       LIMIT 1""", (user_id, channel_id, now-WARNING_GRACE_SECONDS,
+                                     now-STALE_FULL_SECONDS, STARTERS)).fetchone()
+            return row['name'] if row else None
 
     def notify(self, channel_id):
         with self._transaction() as (db, now):

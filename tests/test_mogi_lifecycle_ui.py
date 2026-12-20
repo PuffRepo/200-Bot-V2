@@ -53,7 +53,7 @@ class MogiLifecycleUITest(unittest.IsolatedAsyncioTestCase):
 
         expected = {'start', 'can', 'c', 'canhost', 'ch', 'drop', 'd', 'dropall', 'da',
                     'list', 'l', 'queues', 'ml', 'lineups', 'mllu', 'vote', 'votes', 'teams',
-                    'end', 'nextqueue', 'esn', 'room', 'finish', 'recruit', 'p', 'notify', 'remove', 'r'}
+                    'end', 'nextqueue', 'esn', 'room', 'finish', 'recruit', 'p', 'notify', 'remove', 'r', 'checkin'}
         self.assertEqual(set(self.aliases), expected)
         self.assertEqual({command.name for command in self.bot.pending_application_commands}, expected)
         lab = discord.Bot()

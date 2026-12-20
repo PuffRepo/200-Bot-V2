@@ -325,11 +325,15 @@ async def serve_lab(token: str, runtime=None) -> int:
     def staff(ctx: discord.ApplicationContext) -> bool:
         return lab_channel(ctx) and (ctx.author.guild_permissions.manage_guild or bool(runtime and any(r.id in runtime['roles']['staff'] for r in ctx.author.roles)))
 
-    def restricted(member):
-        return bool(runtime and {r.id for r in member.roles}&{runtime['roles']['loungeless'],runtime['roles']['chat_restricted']})
+    def is_loungeless(member):
+        # Restricted is a Discord chat mute; only Loungeless blocks Lounge access here.
+        return bool(runtime and any(role.id==runtime['roles']['loungeless'] for role in member.roles))
+
+    def is_chat_restricted(member):
+        return bool(runtime and any(role.id==runtime['roles']['chat_restricted'] for role in member.roles))
 
     def reporter(ctx: discord.ApplicationContext) -> bool:
-        if not lab_channel(ctx) or restricted(ctx.author):
+        if not lab_channel(ctx) or is_loungeless(ctx.author):
             return False
         return can_report(ctx.guild_id,DEBUG_CHANNEL_ID,staff(ctx),
                           [role.id for role in ctx.author.roles],int(reporter_role) if reporter_role else None,
@@ -382,8 +386,8 @@ async def serve_lab(token: str, runtime=None) -> int:
                      reason:discord.Option(str,description='Optional context for staff',max_length=400)=None):
         if not workflow_channel(ctx,'name_requests'):
             return await ctx.respond('Use the configured name/flag-request channel.',ephemeral=True)
-        if restricted(ctx.author):
-            return await ctx.respond('Flag requests require unrestricted member access.',ephemeral=True)
+        if is_loungeless(ctx.author):
+            return await ctx.respond('Flag requests are unavailable while you are Loungeless.',ephemeral=True)
         await ctx.defer(ephemeral=True)
         try:
             request_id=await asyncio.to_thread(flag_requests.request,ctx.author.id,country,reason)
@@ -500,12 +504,12 @@ async def serve_lab(token: str, runtime=None) -> int:
                 store.cancel_table(table_id,ctx.author.id,'Preview could not be generated')
             raise
         def authorized(interaction):
-            return not restricted(interaction.user) and interaction.guild_id==LAB_GUILD_ID and interaction.channel_id==ctx.channel_id and can_report(
-                interaction.guild_id,DEBUG_CHANNEL_ID,interaction.user.guild_permissions.manage_guild or bool(runtime and any(r.id in runtime['roles']['staff'] for r in interaction.user.roles)),
-                [role.id for role in interaction.user.roles],int(reporter_role) if reporter_role else None,LAB_GUILD_ID,DEBUG_CHANNEL_ID)
+            return interaction.channel_id==ctx.channel_id and reporter(SimpleNamespace(
+                guild_id=interaction.guild_id,channel_id=interaction.channel_id,author=interaction.user))
         view=TableButtons(store,ratings,table_id,ctx.author.id,result['digest'],authorized,finish_table)
+        evidence_note=f"\nEvidence: {evidence}" if evidence and not is_chat_restricted(ctx.author) else ''
         try:
-            view.message=await ctx.followup.send(f"Table #{table_id}: is this table correct? Choose Yes to apply, or No to cancel. Expires in five minutes."+(f"\nEvidence: {evidence}" if evidence else ''),
+            view.message=await ctx.followup.send(f"Table #{table_id}: is this table correct? Choose Yes to apply, or No to cancel. Expires in five minutes."+evidence_note,
                                                  files=[discord.File(BytesIO(results_png),filename='results.png')],view=view,wait=True)
         except discord.HTTPException:
             store.cancel_table(table_id,ctx.author.id,'Preview delivery failed')
@@ -654,8 +658,10 @@ async def serve_lab(token: str, runtime=None) -> int:
     async def v2stats(ctx:discord.ApplicationContext,member:discord.Member=None,player:str=None,
                       tier:discord.Option(str,choices=['all','c','b','a'])=None,
                       mogi_format:discord.Option(int,choices=[1,2,3,4])=None,last:int=None):
-        if not lab_channel(ctx) or restricted(ctx.author):
-            return await ctx.respond('Use a configured Lounge channel with unrestricted access.',ephemeral=True)
+        if not lab_channel(ctx):
+            return await ctx.respond('Use a configured Lounge channel.',ephemeral=True)
+        if is_loungeless(ctx.author):
+            return await ctx.respond('Player statistics are unavailable while you are Loungeless.',ephemeral=True)
         await ctx.defer(ephemeral=True)
         try:
             if member is not None and player is not None:raise LabError('Choose a member or an exact player name, not both.')
@@ -1086,8 +1092,18 @@ async def serve_lab(token: str, runtime=None) -> int:
         if mogi_routes:
             def manage_mogi(ctx):
                 return reporter(SimpleNamespace(guild_id=ctx.guild_id,channel_id=DEBUG_CHANNEL_ID,author=ctx.author))
-            mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,restricted,manage_mogi,
-                                         name=command_name('v2mogi'))
+            mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,is_loungeless,manage_mogi,
+                                         name=command_name('v2mogi'),chat_restricted=is_chat_restricted)
+            if runtime:
+                from v2.mogi_chat import approved_phrases, register_mogi_chat
+                try:
+                    phrases=approved_phrases(os.environ.get('LOUNGE_RESTRICTED_CHAT_PHRASES'))
+                except LabError as error:
+                    print(f'MOGI QUEUE: phrase commands disabled; invalid LOUNGE_RESTRICTED_CHAT_PHRASES. {error}',flush=True)
+                else:
+                    mogi_commands.extend(register_mogi_chat(bot,queues,LAB_GUILD_ID,mogi_routes,
+                                                            is_loungeless,is_chat_restricted,phrases,
+                                                            name=command_name('v2say'),aliases=('s',) if production else ()))
 
             @bot.event
             async def on_message(message: discord.Message):
@@ -1095,7 +1111,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                         or message.channel.id not in mogi_routes or message.author.bot
                         or message.webhook_id is not None
                         or message.type not in (discord.MessageType.default, discord.MessageType.reply)
-                        or (runtime and (not hasattr(message.author,'roles') or restricted(message.author)))):
+                        or (runtime and (not hasattr(message.author,'roles') or is_loungeless(message.author)))):
                     return
                 # A Discord event's timestamp is enough; message text is never needed.
                 try:
@@ -1115,7 +1131,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                 return
             try:
                 message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
-                                                          restricted=restricted,table_command=command_name('v2table')),timeout=10)
+                                                          restricted=is_loungeless,table_command=command_name('v2table')),timeout=10)
                 if kind=='reminder':
                     if message_id:  # Only an actual Discord post starts the five-minute grace period.
                         await asyncio.to_thread(queues.mark_delivered,state,kind,message_id=message_id)
