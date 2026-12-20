@@ -34,7 +34,7 @@ After race eight, a Reporter or staff member who is not racing in the room can r
 
 Reporters and staff can also run `/recruit` or `/p` to ping the configured **tier role** while there are open seats. These aliases share a five-minute tier cooldown. The manual recruitment command is independent of the automatic `@here` milestones.
 
-Use `/notifyme` in a queue channel to get one private DM when that tier reaches 10 players. To pick another count, use `/notifyme players:6` (1–12). The alert can wait for the next queue and expires after 24 hours. You only get the DM if you aren't already queued or racing. Use `/unnotifyme` in the same channel to cancel. The bot won't ping the channel if your DMs are closed. In the lab, use `/v2notifyme` and `/v2unnotifyme`.
+Use `/notifyme` to get one tag in that channel when the next new queue opens, even if a queue is already open. To get tagged when a queue reaches a player count instead, use `/notifyme players:6` (choose 1–12). The bot does not send a DM. Alerts expire after 24 hours, and `/unnotifyme` cancels your alert in that channel. Use `/listnotifyme` to privately view the channel's subscriptions and see which are for the next queue start or a player count. Listing does not tag anyone. In the lab, use `/v2notifyme`, `/v2unnotifyme`, and `/v2listnotifyme`.
 
 ## Railway rollout
 

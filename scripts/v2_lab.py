@@ -1071,7 +1071,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         from v2.mogi_queue import MogiQueues
         from v2.mogi_discord import register_mogi, publish_mogi_update
         from v2.mogi_alerts import MogiAlerts
-        from v2.mogi_alert_discord import register_mogi_alerts, deliver_mogi_alert
+        from v2.mogi_alert_discord import register_mogi_alerts, deliver_mogi_alerts
         queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'],team_draw=mogi_team_draw)
         if production:
             selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
@@ -1098,7 +1098,8 @@ async def serve_lab(token: str, runtime=None) -> int:
                                          name=command_name('v2mogi'),chat_restricted=is_chat_restricted)
             mogi_alerts=MogiAlerts(store)
             mogi_commands.extend(register_mogi_alerts(bot,mogi_alerts,LAB_GUILD_ID,mogi_routes,is_loungeless,
-                name=command_name('v2notifyme'),cancel_name=command_name('v2unnotifyme')))
+                name=command_name('v2notifyme'),cancel_name=command_name('v2unnotifyme'),
+                list_name=command_name('v2listnotifyme')))
             if runtime:
                 from v2.mogi_chat import approved_phrases, register_mogi_chat
                 try:
@@ -1160,12 +1161,8 @@ async def serve_lab(token: str, runtime=None) -> int:
         while True:
             try:
                 alerts=await asyncio.to_thread(mogi_alerts.due,tuple(mogi_routes),limit=8)
-                results=await asyncio.gather(*(deliver_mogi_alert(bot,mogi_alerts,LAB_GUILD_ID,mogi_routes,
-                    is_loungeless,alert,join_command='can' if production else 'v2mogi can') for alert in alerts),
-                    return_exceptions=True)
-                for error in results:
-                    if isinstance(error,Exception):
-                        print(f'MOGI ALERT: delivery pending ({type(error).__name__}).',flush=True)
+                await deliver_mogi_alerts(bot,mogi_alerts,LAB_GUILD_ID,mogi_routes,is_loungeless,alerts,
+                                          join_command='can' if production else 'v2mogi can')
             except sqlite3.Error as error:
                 print(f'MOGI ALERT: queue check pending ({type(error).__name__}).',flush=True)
             await asyncio.sleep(5)

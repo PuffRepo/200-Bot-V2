@@ -43,9 +43,37 @@ class MogiAlertsStoreTest(unittest.TestCase):
         self.assertEqual(self.alerts.due([11]), [])
         [alert] = self.alerts.due([10, 11])
         self.assertEqual((alert.channel_id, alert.user_id, alert.player_count, alert.expires_at), (10, 40, 3, expires))
-        self.assertEqual(self.alerts.claim(alert), 3)
-        self.assertTrue(self.alerts.finish(alert))
+        self.assertEqual(self.alerts.consume(alert), 3)
+        self.assertIsNone(self.alerts.consume(alert))
         self.assertEqual(self.restart_alerts().due([10, 11]), [])
+
+    def test_default_waits_for_next_queue_in_tier_even_if_it_opens_empty(self):
+        self.queues.join(10, 1)
+        first = self.queues.lineup(10)
+        expires = self.alerts.subscribe(10, 40)
+        [watch] = self.alerts.subscriptions(10)
+        self.assertIsNone(watch.player_count)
+        self.assertEqual(watch.expires_at, expires)
+        self.alerts = self.restart_alerts()
+        self.queues.join(10, 2)
+        self.queues.start(11, 41)
+        self.assertEqual(self.alerts.due([10, 11]), [])
+        self.queues.end(10, 1, privileged=True)
+        self.alerts.subscribe(10, 41)
+        self.assertEqual(self.alerts.due([10]), [])
+        second = self.queues.start(10, 1)
+        self.assertGreater(second['id'], first['id'])
+        self.assertEqual(second['players'], [])
+        a, b = self.alerts.due([10, 11])
+        self.assertEqual((a.user_id, b.user_id), (40, 41))
+        self.assertEqual([self.alerts.consume(a), self.alerts.consume(b)], [0, 0])
+        self.assertEqual(self.alerts.subscriptions(10), [])
+
+    def test_default_notifies_subscriber_when_they_auto_start_queue(self):
+        self.alerts.subscribe(10, 40)
+        self.assertTrue(self.queues.join(10, 40)['auto_started'])
+        [alert] = self.alerts.due([10])
+        self.assertEqual(self.alerts.consume(alert), 1)
 
     def test_unregistered_players_invalid_thresholds_and_expiry(self):
         with self.assertRaisesRegex(LabError, 'Verify'):
@@ -53,43 +81,39 @@ class MogiAlertsStoreTest(unittest.TestCase):
         for count in (0, 13, -1, 1.5, True):
             with self.subTest(count=count), self.assertRaises(LabError):
                 self.alerts.subscribe(10, 40, count)
-        expires = self.alerts.subscribe(10, 40)
+        expires = self.alerts.subscribe(10, 40, 10)
         self.now = expires - 1
         self.fill(10, range(1, 11))
         [alert] = self.alerts.due([10])
         self.assertEqual(alert.player_count, 10)
         self.now = expires
-        self.assertIsNone(self.alerts.claim(alert))
+        self.assertIsNone(self.alerts.consume(alert))
+        self.assertEqual(self.alerts.subscriptions(10), [])
         self.assertEqual(self.alerts.due([10]), [])
         self.assertFalse(self.alerts.unsubscribe(10, 40))
 
-    def test_claim_checks_threshold_and_live_participation_again(self):
+    def test_consume_rechecks_current_queue_count_and_allows_queued_subscriber(self):
         self.alerts.subscribe(10, 40, 2)
         self.fill(10, [1, 2])
         [alert] = self.alerts.due([10])
         self.queues.remove(10, 2)
-        self.assertIsNone(self.alerts.claim(alert))
-        self.queues.join(10, 2)
-        self.queues.join(11, 40)
-        self.assertIsNone(self.alerts.claim(alert))
-        self.assertEqual(self.alerts.due([10, 11]), [])
-        self.queues.end(11, 40, privileged=True)
-        self.queues.join(10, 3)
-        self.assertEqual(self.alerts.claim(alert), 3)
+        self.assertIsNone(self.alerts.consume(alert))
+        self.queues.join(10, 40)
+        self.assertEqual(self.alerts.consume(alert), 2)
 
-    def test_active_racers_and_standbys_do_not_get_dms_but_handoff_releases_standby(self):
+    def test_handoff_opens_a_new_queue_and_active_racers_remain_subscribed(self):
         self.fill(10, range(1, 14))
         self.fill(11, [20, 21])
-        for uid in (1, 13):
-            self.alerts.subscribe(11, uid, 2)
-        self.assertEqual(self.alerts.due([10, 11]), [])
+        self.alerts.subscribe(10, 1)
+        self.alerts.subscribe(11, 1, 2)
+        [explicit] = self.alerts.due([10, 11])
+        self.assertEqual((explicit.channel_id, self.alerts.consume(explicit)), (11, 2))
         self.now += VOTE_SECONDS
         self.queues.finalize_due([10, 11])
         room = self.queues.teams(10)['id']
         self.queues.esn(10, 14, room)
-        self.assertEqual([a.user_id for a in self.alerts.due([11])], [13])
-        self.queues.finish(10, room, 14)
-        self.assertEqual([a.user_id for a in self.alerts.due([11])], [1, 13])
+        [opened] = self.alerts.due([10, 11])
+        self.assertEqual((opened.channel_id, opened.user_id, self.alerts.consume(opened)), (10, 1, 0))
 
     def test_full_threshold_and_expired_waiting_seats_are_counted_accurately(self):
         self.alerts.subscribe(10, 40, 12)
@@ -98,7 +122,7 @@ class MogiAlertsStoreTest(unittest.TestCase):
         self.queues.join(10, 12)
         self.queues.join(10, 13)
         [full] = self.alerts.due([10])
-        self.assertEqual(self.alerts.claim(full), 12)
+        self.assertEqual(self.alerts.consume(full), 12)
 
         self.alerts.subscribe(11, 41, 2)
         self.queues.join(11, 14)
@@ -108,10 +132,10 @@ class MogiAlertsStoreTest(unittest.TestCase):
         self.queues.join(11, 15)
         [waiting] = self.alerts.due([11])
         self.now += WARNING_GRACE_SECONDS
-        self.assertIsNone(self.alerts.claim(waiting))
+        self.assertIsNone(self.alerts.consume(waiting))
         self.assertEqual(self.alerts.due([11]), [])
 
-    def test_batch_is_bounded_and_losing_a_claim_cannot_finish_the_winning_lease(self):
+    def test_batch_is_bounded_and_concurrent_workers_consume_each_alert_only_once(self):
         for uid in range(2, MAX_BATCH + 6):
             self.alerts.subscribe(10, uid, 1)
         self.queues.join(10, 1)
@@ -119,33 +143,29 @@ class MogiAlertsStoreTest(unittest.TestCase):
         [first] = self.alerts.due([10], 1)
         [second] = self.alerts.due([10], 1)
         with ThreadPoolExecutor(2) as pool:
-            claimed = list(pool.map(self.alerts.claim, (first, second)))
-        self.assertCountEqual(claimed, [1, None])
-        winner, loser = (first, second) if claimed[0] else (second, first)
-        self.assertFalse(self.alerts.finish(loser, retry=True))
-        self.assertFalse(self.alerts.finish(loser))
-        self.assertTrue(self.alerts.finish(winner))
-        self.assertNotIn(winner.user_id, [a.user_id for a in self.alerts.due([10])])
+            consumed = list(pool.map(self.alerts.consume, (first, second)))
+        self.assertCountEqual(consumed, [1, None])
+        self.assertFalse(self.alerts.finish(first, retry=True))
+        self.assertNotIn(first.user_id, [a.user_id for a in self.alerts.due([10])])
 
     def test_transient_failure_throttling_survives_restart_without_extending_expiry(self):
         expires = self.alerts.subscribe(10, 40, 1)
         self.queues.join(10, 1)
         [first] = self.alerts.due([10])
-        self.assertTrue(self.alerts.finish(first, retry=True))  # Failure before claim.
+        self.assertTrue(self.alerts.finish(first, retry=True))
         self.alerts = self.restart_alerts()
         self.now += RETRY_SECONDS - 1
         self.assertEqual(self.alerts.due([10]), [])
         self.now += 1
         [second] = self.alerts.due([10])
         self.assertEqual(second.expires_at, expires)
-        self.assertIsNone(self.alerts.claim(first))
-        self.assertEqual(self.alerts.claim(second), 1)
+        self.assertIsNone(self.alerts.consume(first))
         self.assertTrue(self.alerts.finish(second, retry=True))
         self.now += RETRY_SECONDS
         [third] = self.alerts.due([10])
         self.assertEqual(third.expires_at, expires)
         self.assertFalse(self.alerts.finish(second))
-        self.assertEqual(self.alerts.claim(third), 1)
+        self.assertEqual(self.alerts.consume(third), 1)
 
     def test_unsubscribe_or_resubscribe_prevents_stale_callbacks(self):
         self.alerts.subscribe(10, 40, 1)
@@ -153,15 +173,15 @@ class MogiAlertsStoreTest(unittest.TestCase):
         self.fill(10, [1])
         self.fill(11, [2])
         [previous] = self.alerts.due([10])
-        self.assertEqual(self.alerts.claim(previous), 1)
         self.alerts.subscribe(10, 40, 2)
+        self.assertIsNone(self.alerts.consume(previous))
         self.assertFalse(self.alerts.finish(previous))
         self.queues.join(10, 3)
         [current] = self.alerts.due([10])
         self.assertEqual(current.player_count, 2)
         self.assertTrue(self.alerts.unsubscribe(10, 40))
         self.assertFalse(self.alerts.unsubscribe(10, 40))
-        self.assertIsNone(self.alerts.claim(current))
+        self.assertIsNone(self.alerts.consume(current))
         self.assertEqual([a.channel_id for a in self.alerts.due([10, 11])], [11])
 
     def test_stale_season_and_retired_accounts_cannot_receive_alerts(self):
@@ -170,7 +190,8 @@ class MogiAlertsStoreTest(unittest.TestCase):
         [old_season] = self.alerts.due([10])
         self.store.start_lab_season('LAB-S9', 999)
         self.queues.join(10, 1)
-        self.assertIsNone(self.alerts.claim(old_season))
+        self.assertIsNone(self.alerts.consume(old_season))
+        self.assertEqual(self.alerts.subscriptions(10), [])
         self.assertEqual(self.alerts.due([10]), [])
 
         self.alerts.subscribe(10, 40, 1)
@@ -178,12 +199,38 @@ class MogiAlertsStoreTest(unittest.TestCase):
         transfers = AccountTransfers(self.store)
         p = transfers.preview(40, 100, 999, 'Verified replacement account')
         transfers.apply(40, 100, 999, 'Verified replacement account', p['digest'])
-        self.assertIsNone(self.alerts.claim(old_account))
+        self.assertIsNone(self.alerts.consume(old_account))
+        self.assertEqual(self.alerts.subscriptions(10), [])
         self.assertEqual(self.alerts.due([10]), [])
         with self.assertRaisesRegex(LabError, 'Verify'):
             self.alerts.subscribe(10, 40, 1)
         self.alerts.subscribe(10, 100, 1)
         self.assertEqual([a.user_id for a in self.alerts.due([10])], [100])
+
+    def test_list_is_grouped_by_trigger_and_excludes_other_tiers_and_unsubscribed(self):
+        for uid, count in [(1, 12), (2, 2), (3, None), (4, 2), (5, None), (6, 3)]:
+            self.alerts.subscribe(10, uid, count)
+        self.alerts.subscribe(11, 7)
+        self.alerts.unsubscribe(10, 6)
+        self.assertEqual([(a.user_id, a.player_count) for a in self.alerts.subscriptions(10)],
+                         [(3, None), (5, None), (2, 2), (4, 2), (1, 12)])
+
+    def test_previous_private_subscriptions_are_neither_pinged_nor_listed(self):
+        with self.store.connect() as db:
+            db.execute('DROP TABLE mogi_alerts')
+            db.execute('''CREATE TABLE mogi_alerts(season TEXT NOT NULL,channel_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,player_count INTEGER NOT NULL CHECK(player_count BETWEEN 1 AND 12),
+                expires_at INTEGER NOT NULL,version TEXT NOT NULL,next_attempt INTEGER NOT NULL,lease TEXT,
+                PRIMARY KEY(season,channel_id,user_id))''')
+            db.execute('INSERT INTO mogi_alerts VALUES (?,?,?,?,?,?,?,NULL)',
+                       ('LAB-INITIAL',10,40,1,self.now+100,'private-preview',self.now))
+        self.alerts = self.restart_alerts()
+        self.queues.join(10, 1)
+        self.assertEqual(self.alerts.subscriptions(10), [])
+        self.assertEqual(self.alerts.due([10]), [])
+        self.alerts.subscribe(10, 40, 1)
+        [alert] = self.alerts.due([10])
+        self.assertEqual(self.alerts.consume(alert), 1)
 
 
 if __name__ == '__main__':
