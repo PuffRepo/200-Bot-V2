@@ -22,6 +22,15 @@ class S9MathTest(unittest.TestCase):
                 self.assertEqual(placement_mmr(self.policy,score+1,tier),values[i+1])
             self.assertEqual(placement_mmr(self.policy,180,tier),6000)
 
+    def test_rating_validation_distinguishes_wrong_total_from_individual_score(self):
+        players = [{'user_id':i,'name':str(i),'score':82,'mmr':6000} for i in range(12)]
+        players[0]['score'] = 80
+        with self.assertRaisesRegex(LabError,r'982; expected 984 \(2 points short\)'):
+            calculate_table(self.policy,players,3,'tier-all')
+        players[0]['score'] = 181
+        with self.assertRaisesRegex(LabError,'whole numbers from 0 to 180'):
+            calculate_table(self.policy,players,3,'tier-all')
+
     def test_legacy_reference_table_is_unchanged(self):
         scores=[129,70,66,96,95,54,108,80,53,87,81,65]
         mmrs=[10304,2741,2223,5189,3809,218,6050,4120,1954,2531,6833,3550]

@@ -26,13 +26,15 @@ If the bot restarts, rosters and votes are saved; use slash commands if buttons 
 **Restricted** mutes regular chat. Players with that role can still use **Can** or `/can`, play and vote. Ask another player to host and share the room code. **Loungeless** still blocks Lounge play.
 
 - While waiting in the queue, use `/checkin` in that channel to renew your spot privately, without posting a chat message.
-- While queued or racing, use `/s phrase:nice` or `/s phrase:MKS` in the enabled queue channel. `/s` is short for `/say`. Start typing a track's name or code to see choices such as `MKS — Mario Kart Stadium`. Choosing a track posts its code and a card with the full name and Nintendo's course image. Both commands share a ten-second cooldown per player, and a successful post keeps your spot while waiting. The phrase and check-in commands are for players with Restricted chat only. In the lab, use `/v2say` and `/v2mogi checkin`.
+- Anyone queued or racing can use `/s phrase:nice` or `/s phrase:MKS` in their enabled queue channel, including players with Restricted chat. `/s` is short for `/say`. Start typing a track's name or code to see choices such as `MKS — Mario Kart Stadium`. Choosing a track posts its code and a card with the full name and Nintendo's course image. Both aliases share a ten-second cooldown per player, and a successful post keeps your spot while waiting. `/checkin` is still for players with Restricted chat. In the lab, use `/v2say` and `/v2mogi checkin`.
 
 ## Open the next queue and recruit
 
 After race eight, a Reporter or staff member who is not racing in the room can run `/esn race_eight_complete:true` (or `/nextqueue`). The previous room keeps its 12 players, team draw and score template. Those players cannot queue again until staff or a Reporter runs `/finish`. Standbys are free to can for the new queue. Use `/room` to retrieve an older roster. If more than one room matches, these commands offer a private picker showing the format and handoff time. No mogi number is needed; published results still have table IDs.
 
 Reporters and staff can also run `/recruit` or `/p` to ping the configured **tier role** while there are open seats. These aliases share a five-minute tier cooldown. The manual recruitment command is independent of the automatic `@here` milestones.
+
+Use `/notifyme` to get one tag in that channel when the next new queue opens, even if a queue is already open. To get tagged when a queue reaches a player count instead, use `/notifyme players:6` (choose 1–12). The bot does not send a DM. Alerts expire after 24 hours, and `/unnotifyme` cancels your alert in that channel. Use `/listnotifyme` to privately view the channel's subscriptions and see which are for the next queue start or a player count. Listing does not tag anyone. In the lab, use `/v2notifyme`, `/v2unnotifyme`, and `/v2listnotifyme`.
 
 ## Railway rollout
 

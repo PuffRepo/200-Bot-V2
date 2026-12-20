@@ -1070,6 +1070,8 @@ async def serve_lab(token: str, runtime=None) -> int:
     if mogi_enabled:
         from v2.mogi_queue import MogiQueues
         from v2.mogi_discord import register_mogi, publish_mogi_update
+        from v2.mogi_alerts import MogiAlerts
+        from v2.mogi_alert_discord import register_mogi_alerts, deliver_mogi_alerts
         queues=MogiQueues(store,unplaced_mmr=ratings.policy['unplaced_mmr'],team_draw=mogi_team_draw)
         if production:
             selected=os.environ.get('LOUNGE_MOGI_QUEUE_TIERS') or ','.join(runtime['tiers'])
@@ -1094,6 +1096,10 @@ async def serve_lab(token: str, runtime=None) -> int:
                 return reporter(SimpleNamespace(guild_id=ctx.guild_id,channel_id=DEBUG_CHANNEL_ID,author=ctx.author))
             mogi_commands=register_mogi(bot,queues,LAB_GUILD_ID,mogi_routes,is_loungeless,manage_mogi,
                                          name=command_name('v2mogi'),chat_restricted=is_chat_restricted)
+            mogi_alerts=MogiAlerts(store)
+            mogi_commands.extend(register_mogi_alerts(bot,mogi_alerts,LAB_GUILD_ID,mogi_routes,is_loungeless,
+                name=command_name('v2notifyme'),cancel_name=command_name('v2unnotifyme'),
+                list_name=command_name('v2listnotifyme')))
             if runtime:
                 from v2.mogi_chat import approved_phrases, register_mogi_chat
                 try:
@@ -1102,7 +1108,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                     print(f'MOGI QUEUE: phrase commands disabled; invalid LOUNGE_RESTRICTED_CHAT_PHRASES. {error}',flush=True)
                 else:
                     mogi_commands.extend(register_mogi_chat(bot,queues,LAB_GUILD_ID,mogi_routes,
-                                                            is_loungeless,is_chat_restricted,phrases,
+                                                            is_loungeless,phrases,
                                                             name=command_name('v2say'),aliases=('s',) if production else ()))
 
             @bot.event
@@ -1150,6 +1156,16 @@ async def serve_lab(token: str, runtime=None) -> int:
             except Exception as error:
                 print(f'MOGI QUEUE: maintenance pending ({type(error).__name__}).',flush=True)
             await asyncio.sleep(3)
+
+    async def mogi_alert_maintenance():
+        while True:
+            try:
+                alerts=await asyncio.to_thread(mogi_alerts.due,tuple(mogi_routes),limit=8)
+                await deliver_mogi_alerts(bot,mogi_alerts,LAB_GUILD_ID,mogi_routes,is_loungeless,alerts,
+                                          join_command='can' if production else 'v2mogi can')
+            except sqlite3.Error as error:
+                print(f'MOGI ALERT: queue check pending ({type(error).__name__}).',flush=True)
+            await asyncio.sleep(5)
 
     connection = asyncio.create_task(bot.start(token, reconnect=False))
     ready = asyncio.create_task(bot.wait_until_ready())
@@ -1237,11 +1253,14 @@ async def serve_lab(token: str, runtime=None) -> int:
                     except Exception as error:print(f'Member synchronization pending ({type(error).__name__}).')
         maintenance_task=asyncio.create_task(maintenance())
         mogi_task=asyncio.create_task(mogi_maintenance()) if mogi_routes else None
+        mogi_alert_task=asyncio.create_task(mogi_alert_maintenance()) if mogi_routes else None
         try:await connection
         finally:
-            if mogi_task:
-                mogi_task.cancel()
-                with suppress(asyncio.CancelledError):await mogi_task
+            for task in (mogi_task,mogi_alert_task):
+                if task:task.cancel()
+            for task in (mogi_task,mogi_alert_task):
+                if task:
+                    with suppress(asyncio.CancelledError):await task
             maintenance_task.cancel()
             with suppress(asyncio.CancelledError):await maintenance_task
         return 0
