@@ -48,11 +48,27 @@ class MogiJoinVisibilityTest(unittest.IsolatedAsyncioTestCase):
         self.queues.join.assert_called_once_with(200, 101)
         self.public.assert_awaited_once()
         message = self.public.await_args.args[0]
-        self.assertEqual(message, 'Beltran900 has joined the mogi -- 1 player\nYou can `/d` in 15 seconds.')
+        self.assertEqual(message, 'Beltran900 has joined the mogi -- 1 player\nYou can `/d` in 15 seconds if the queue is still open.')
         self.original.assert_awaited_once()
         self.ctx.followup.send.assert_not_awaited()
         self.assertNotIn(self.ctx.author.display_name, message)
         self.assertEqual(self.public.await_args.kwargs['allowed_mentions'].to_dict()['parse'], [])
+
+    async def test_twelfth_player_sees_locked_lineup_but_standbys_can_drop(self):
+        self.state['state'] = 'full'
+        self.state['players'] = [{'user_id': uid, 'name': f'Racer {uid}', 'mmr': 900}
+                                 for uid in range(90,102)]
+        await self.commands['can'](self.ctx)
+        message = self.public.await_args.args[0]
+        self.assertIn('12 players',message)
+        self.assertIn('lineup is now locked',message)
+        self.assertNotIn('15 seconds',message)
+
+        self.state['players'].insert(0,{'user_id':89,'name':'Racer 89','mmr':900})
+        await self.commands['can'](self.ctx)
+        message = self.public.await_args.args[0]
+        self.assertIn('standby list',message)
+        self.assertIn('You can `/d` in 15 seconds.',message)
 
     async def test_public_join_does_not_render_a_players_name_as_markup_or_ping(self):
         self.state['players'][0]['name'] = '@everyone **Racer**'

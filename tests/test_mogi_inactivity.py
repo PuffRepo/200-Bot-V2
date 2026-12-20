@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from v2.lab_ratings import LabRatings
-from v2.lab_store import LabStore
+from v2.lab_store import LabError, LabStore
 from v2.mogi_queue import MogiQueues
 
 
@@ -133,6 +133,43 @@ class MogiInactivityTest(unittest.TestCase):
         self.assertEqual(self.queues.lineup(10)['id'],old['id'])
         self.assertEqual(self.queues.lineup(10)['players'],old['players'])
 
+    def test_private_checkin_renews_only_the_callers_live_waiting_spot(self):
+        slot=self.queues.join(10,1)
+        self.now+=1500
+        [(kind,reminder)]=self.queues.finalize_due([10])
+        self.queues.mark_delivered(reminder,kind,message_id=500)
+        self.now+=299
+        with self.assertRaises(LabError):
+            self.queues.checkin(11,1)
+        with self.assertRaises(LabError):
+            self.queues.checkin(10,2)
+        self.queues.checkin(10,1)
+        self.queues.checkin(10,1)  # A quick repeat does not misreport a missing seat.
+        self.now+=1
+        self.assertEqual(self.queues.finalize_due([10]),[])
+        self.assertEqual(self.queues.lineup(10)['players'],slot['players'])
+        self.now+=1499
+        [(kind,reminder)]=self.queues.finalize_due([10])
+        self.queues.mark_delivered(reminder,kind,message_id=501)
+        self.now+=300
+        with self.assertRaisesRegex(LabError,'unexpired waiting spot'):
+            self.queues.checkin(10,1)
+        [(kind,_)]=self.queues.finalize_due([10])
+        self.assertEqual(kind,'inactive')
+
+    def test_checkin_does_not_renew_full_or_handed_off_room(self):
+        for user in range(1,13):
+            self.queues.join(10,user)
+        self.now+=60
+        self.queues.finalize_due([10])
+        with self.assertRaises(LabError):
+            self.queues.checkin(10,1)
+        full=self.queues.lineup(10)
+        self.queues.esn(10,30,full['id'])
+        with self.assertRaises(LabError):
+            self.queues.checkin(10,1)
+        self.assertEqual(self.queues.room(10,full['id'])['players'],full['players'])
+
 
 @unittest.skipUnless(importlib.util.find_spec('discord'), 'Install Pycord to check inactivity pings')
 class MogiInactivityPublishTest(unittest.IsolatedAsyncioTestCase):
@@ -146,7 +183,8 @@ class MogiInactivityPublishTest(unittest.IsolatedAsyncioTestCase):
         state={'id':11,'channel_id':200,'user_id':222,'touched_at':10000}
         with patch('v2.mogi_discord.discord.TextChannel',SimpleNamespace):
             for kind,text in (
-                ('reminder','<@222> Post in this channel within 5 minutes to keep your spot in the mogi.'),
+                ('reminder','<@222> Post in this channel within 5 minutes to keep your spot in the mogi. '
+                            'If chat is restricted, use `/checkin`.'),
                 ('inactive','<@222> has been removed due to inactivity'),
             ):
                 self.assertEqual(await publish_mogi_update(bot,100,{200:{'tier':'tier-all'}},queues,state,kind),500)
@@ -156,6 +194,64 @@ class MogiInactivityPublishTest(unittest.IsolatedAsyncioTestCase):
             queues.reminder_current.return_value=False
             self.assertEqual(await publish_mogi_update(bot,100,{200:{'tier':'tier-all'}},queues,state,'reminder'),0)
             self.assertEqual(channel.send.await_count,2)
+            queues.reminder_current.return_value=True
+            await publish_mogi_update(bot,100,{200:{'tier':'tier-all'}},queues,state,'reminder',table_command='v2table')
+            self.assertIn('`/v2mogi checkin`',channel.send.await_args.args[0])
             queues.rejoined_after_inactivity.return_value=True
             await publish_mogi_update(bot,100,{200:{'tier':'tier-all'}},queues,state,'inactive')
             self.assertIn('already rejoined',channel.send.await_args.args[0])
+
+    async def test_only_chat_restricted_waiters_can_check_in_privately(self):
+        import discord
+        from v2.mogi_discord import register_mogi
+
+        bot=discord.Bot()
+        self.addAsyncCleanup(bot.close)
+        queues=SimpleNamespace(checkin=Mock())
+        actor=SimpleNamespace(id=222,chat_restricted=True,loungeless=False)
+        ctx=SimpleNamespace(author=actor,guild_id=100,channel_id=200,respond=AsyncMock(),defer=AsyncMock(),
+                            channel=SimpleNamespace(send=AsyncMock()),followup=SimpleNamespace(send=AsyncMock()))
+        commands={cmd.name:cmd.callback for cmd in register_mogi(
+            bot,queues,100,{200:{'tier':'tier-all'}},lambda p:p.loungeless,lambda _:False,
+            chat_restricted=lambda p:p.chat_restricted)}
+        await commands['checkin'](ctx)
+        queues.checkin.assert_called_once_with(200,222)
+        self.assertTrue(ctx.followup.send.await_args.kwargs['ephemeral'])
+        ctx.channel.send.assert_not_awaited()
+
+        queues.checkin.reset_mock()
+        actor.chat_restricted=False
+        await commands['checkin'](ctx)
+        self.assertIn('Post in the queue channel',ctx.respond.await_args.args[0])
+        actor.chat_restricted=True
+        actor.loungeless=True
+        await commands['checkin'](ctx)
+        self.assertIn('access is restricted',ctx.respond.await_args.args[0])
+        actor.loungeless=False
+        ctx.channel_id=201
+        await commands['checkin'](ctx)
+        self.assertIn('configured Lounge queue channel',ctx.respond.await_args.args[0])
+        queues.checkin.assert_not_called()
+
+    async def test_chat_restricted_operator_can_use_fixed_notice_but_not_custom_text_or_hosting(self):
+        import discord
+        from v2.mogi_discord import register_mogi
+
+        bot=discord.Bot()
+        self.addAsyncCleanup(bot.close)
+        queues=SimpleNamespace(notify=Mock(return_value={'players':[{'user_id':222}]}),join=Mock())
+        actor=SimpleNamespace(id=222)
+        ctx=SimpleNamespace(author=actor,guild_id=100,channel_id=200,respond=AsyncMock(),defer=AsyncMock(),
+                            channel=SimpleNamespace(send=AsyncMock()),followup=SimpleNamespace(send=AsyncMock()))
+        commands={cmd.name:cmd.callback for cmd in register_mogi(
+            bot,queues,100,{200:{'tier':'tier-all'}},lambda _:False,lambda _:True,
+            chat_restricted=lambda _:True)}
+        await commands['ch'](ctx)
+        queues.join.assert_not_called()
+        self.assertIn('let another player host',ctx.respond.await_args.args[0])
+        await commands['notify'](ctx,'Free-form text')
+        queues.notify.assert_not_called()
+        self.assertIn('without a custom message',ctx.respond.await_args.args[0])
+        await commands['notify'](ctx)
+        queues.notify.assert_called_once_with(200)
+        self.assertEqual(ctx.followup.send.await_args.args[0],'Mogi players · <@222>')

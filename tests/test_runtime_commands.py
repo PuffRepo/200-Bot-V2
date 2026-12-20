@@ -41,13 +41,14 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
     async def test_mogi_commands_are_opt_in_and_keep_the_table_command(self):
         with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0','LOUNGE_MOGI_TEAM_DRAW':'invalid'}):
             disabled=await self.construct('production')
-        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all',
+                                    'LOUNGE_RESTRICTED_CHAT_PHRASES':'nice'}):
             enabled=await self.construct('production')
         self.assertNotIn('mogi',disabled|enabled)
         self.assertIn('table',disabled&enabled)
         self.assertEqual(enabled-disabled,{'start','can','c','canhost','ch','drop','d','dropall','da',
             'list','l','queues','ml','lineups','mllu','vote','votes','teams','end','nextqueue','esn','p',
-            'recruit','room','finish','notify','remove','r'})
+            'recruit','room','finish','notify','remove','r','checkin','say'})
         self.assertTrue(self.built_bot.intents.guild_messages)
         self.assertFalse(self.built_bot.intents.message_content)
 
@@ -123,6 +124,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 await callback(msg)
                 activity.assert_not_called()
                 msg.type=discord.MessageType.reply
+                author.roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]
                 await callback(msg)
                 activity.assert_called_once_with(200,123,posted_at=1700000020)
 
@@ -136,7 +138,8 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                                    ('ml','queues'),('mllu','lineups'),('da','dropall'),
                                    ('esn','nextqueue'),('p','recruit'),('r','remove')]:
                 self.assertIs(commands[alias].callback,commands[handler].callback)
-            actor=SimpleNamespace(id=101,roles=[],guild_permissions=SimpleNamespace(manage_guild=False))
+            actor=SimpleNamespace(id=101,roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])],
+                                  guild_permissions=SimpleNamespace(manage_guild=False))
             guild=SimpleNamespace(get_channel=lambda cid:SimpleNamespace(
                 permissions_for=lambda _:SimpleNamespace(view_channel=cid==200)))
             ctx=SimpleNamespace(author=actor,guild=guild,guild_id=runtime['guild_id'],channel_id=200,
@@ -174,6 +177,108 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(queues.lineup(200)['players']),12)
         with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all,tier-c'}):
             await self.construct('production',exercise)
+
+    async def test_chat_restricted_player_can_join_and_vote_without_staff_access(self):
+        from datetime import datetime, timezone
+        import discord
+        from v2.mogi_discord import VoteButtons
+
+        async def exercise(bot,runtime):
+            commands={c.name:c.callback for c in bot.pending_application_commands}
+            callback=bot.on_message
+            wiring=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
+            queues=wiring['queues']
+            with queues.store.connect() as db:
+                db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                               [(uid,f'Player {uid}') for uid in range(101,113)])
+            guild_id=runtime['guild_id']
+            restricted_role=SimpleNamespace(id=runtime['roles']['chat_restricted'])
+            loungeless_role=SimpleNamespace(id=runtime['roles']['loungeless'])
+            actor=SimpleNamespace(id=777,roles=[restricted_role],guild_permissions=SimpleNamespace(manage_guild=False))
+            channel=SimpleNamespace(send=AsyncMock())
+            interaction=SimpleNamespace(user=actor,guild_id=guild_id,channel_id=200,id=1000,
+                created_at=datetime.now(timezone.utc),response=SimpleNamespace(send_message=AsyncMock(),defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),delete_original_response=AsyncMock())
+            ctx=SimpleNamespace(author=actor,guild_id=guild_id,channel_id=200,channel=channel,
+                respond=AsyncMock(),defer=AsyncMock(),followup=interaction.followup,interaction=interaction)
+            await commands['c'](ctx)
+            self.assertIn('Verify with the Lounge bot',ctx.followup.send.call_args.args[0])
+            channel.send.assert_not_awaited()
+
+            actor.id=101
+            await commands['c'](ctx)
+            self.assertEqual([p['user_id'] for p in queues.lineup(200)['players']],[101])
+            panel=channel.send.call_args.kwargs['view']
+            self.addCleanup(panel.stop)
+            can=next(button for button in panel.children if button.label=='Can')
+            actor.id=102
+            with patch.object(discord,'ApplicationContext',return_value=ctx):
+                actor.roles=[restricted_role,loungeless_role]
+                await can.callback(interaction)
+                self.assertEqual([p['user_id'] for p in queues.lineup(200)['players']],[101])
+                actor.roles=[restricted_role]
+                await can.callback(interaction)
+            self.assertEqual([p['user_id'] for p in queues.lineup(200)['players']],[101,102])
+            await commands['notify'](ctx)
+            self.assertIn('Reporter or staff permission',ctx.respond.call_args.args[0])
+
+            for uid in range(103,113):queues.join(200,uid)
+            voting=VoteButtons(queues,guild_id,queues.lineup(200),wiring['is_loungeless'])
+            self.addCleanup(voting.stop)
+            await voting.children[0].callback(interaction)
+            self.assertIn('Vote recorded: FFA',ctx.followup.send.call_args.args[0])
+            self.assertTrue(ctx.followup.send.call_args.kwargs['ephemeral'])
+            actor.roles=[restricted_role,loungeless_role]
+            interaction.id+=1
+            await voting.children[1].callback(interaction)
+            tally=queues.lineup(200)['vote_counts']
+            self.assertEqual((tally[1],tally[2]),(1,0))
+
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+            await self.construct('production',exercise)
+
+    async def test_chat_restricted_reporter_can_open_and_use_table_confirmation_in_tier_channel(self):
+        async def exercise(bot,runtime):
+            command=next(c for c in bot.pending_application_commands if c.name=='table')
+            callback=command.callback
+            wiring=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
+            publisher,store=wiring['publisher'],wiring['store']
+            with store.connect() as db:
+                db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                               [(uid,f'Player {uid}') for uid in range(101,113)])
+            scores='\n'.join(f'Player {uid} 82' for uid in range(101,113))
+            restricted_role=SimpleNamespace(id=runtime['roles']['chat_restricted'])
+            reporter_role=SimpleNamespace(id=runtime['roles']['reporter'])
+            actor=SimpleNamespace(id=101,roles=[restricted_role],guild_permissions=SimpleNamespace(manage_guild=False))
+            tier=runtime['tiers']['tier-all']
+            ctx=SimpleNamespace(author=actor,guild_id=runtime['guild_id'],channel_id=tier['submission_channel_id'],
+                respond=AsyncMock(),defer=AsyncMock(),followup=SimpleNamespace(send=AsyncMock()))
+            with patch.object(publisher,'destination',new_callable=AsyncMock), \
+                    patch.object(publisher,'prepare',new_callable=AsyncMock), \
+                    patch('scripts.v2_lab.render_results',return_value=b'fake for permission test'):
+                await callback(ctx,2,scores)
+                self.assertIn('Reporter/staff permission',ctx.respond.call_args.args[0])
+                ctx.defer.assert_not_called()
+                actor.roles=[restricted_role,reporter_role]
+                evidence='https://example.com/table-evidence'
+                await callback(ctx,2,scores,evidence=evidence)
+                self.assertNotIn(evidence,ctx.followup.send.call_args.args[0])
+                with store.connect() as db:
+                    self.assertEqual(db.execute('SELECT evidence FROM tables').fetchone()[0],evidence)
+                options=ctx.followup.send.call_args.kwargs
+                view=options['view']
+                self.addCleanup(view.stop)
+                self.addCleanup(options['files'][0].close)
+                interaction=SimpleNamespace(user=actor,guild_id=ctx.guild_id,channel_id=ctx.channel_id,
+                    response=SimpleNamespace(send_message=AsyncMock()))
+                self.assertTrue(await view.interaction_check(interaction))
+                interaction.channel_id=tier['results_channel_id']
+                self.assertFalse(await view.interaction_check(interaction))
+                interaction.channel_id=ctx.channel_id
+                actor.roles.append(SimpleNamespace(id=runtime['roles']['loungeless']))
+                self.assertFalse(await view.interaction_check(interaction))
+
+        await self.construct('production',exercise)
 
     async def test_swapscore_routes_and_confirms_for_the_original_reporter_only(self):
         async def exercise(bot,runtime):
@@ -229,10 +334,10 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 await command.callback(ctx,'Japan','Member context')
                 self.assertIn('registered and verified',ctx.followup.send.call_args.args[0])
                 with store.connect() as db:db.execute("INSERT INTO players(user_id,name,verified_by) VALUES (123,'Member',999)")
-                actor.roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]
+                actor.roles=[SimpleNamespace(id=runtime['roles']['loungeless'])]
                 await command.callback(ctx,'Japan','Member context')
-                self.assertIn('unrestricted',ctx.respond.call_args.args[0])
-                actor.roles=[]
+                self.assertIn('Loungeless',ctx.respond.call_args.args[0])
+                actor.roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]
                 await command.callback(ctx,'Japan','Member context')
                 self.assertIn('recorded for staff review',ctx.followup.send.call_args.args[0])
                 with store.connect() as db:
@@ -454,6 +559,9 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('between 1 and 1000',ctx.followup.send.call_args.args[0])
             await command.callback(ctx,member=SimpleNamespace(id=123),player='国際 ★')
             self.assertIn('not both',ctx.followup.send.call_args.args[0])
+            actor.roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]
+            await command.callback(ctx)
+            self.assertEqual(ctx.followup.send.call_args.kwargs['embed'].title,'S9 Player Statistics')
             actor.roles=[SimpleNamespace(id=runtime['roles']['loungeless'])]
             await command.callback(ctx)
             ctx.respond.assert_awaited_once()

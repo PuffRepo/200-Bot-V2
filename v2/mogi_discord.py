@@ -176,7 +176,7 @@ class VoteButtons(discord.ui.View):
 
 
 async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restricted=lambda _:False,
-                              table_command='table'):
+                              table_command='table', checkin_command=None):
     """Deliver a worker-claimed update; the worker records the returned message ID."""
     channel_id = state['channel_id']
     route = routes.get(channel_id)
@@ -189,7 +189,9 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
         if not await asyncio.to_thread(queues.reminder_current,state):
             return 0
         player, mentions = _user_mentions([state['user_id']])
-        message = await channel.send(f"{player} Post in this channel within 5 minutes to keep your spot in the mogi.",
+        checkin_command = checkin_command or ('v2mogi checkin' if table_command=='v2table' else 'checkin')
+        message = await channel.send(f"{player} Post in this channel within 5 minutes to keep your spot in the mogi. "
+                                     f"If chat is restricted, use `/{checkin_command}`.",
                                      allowed_mentions=mentions)
         return message.id
     if kind == 'inactive':
@@ -243,14 +245,15 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
     return message.id
 
 
-def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name='mogi'):
+def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name='mogi',
+                  chat_restricted=lambda _:False):
     """Register flat guild commands in production and a namespaced group in the lab."""
     group = discord.SlashCommandGroup(name, 'Organize Lounge mogis', guild_ids=[guild_id])
     lab = name != 'mogi'
     command_prefix = f'{name} ' if lab else ''
     table_command = 'v2table' if lab else 'table'
 
-    async def authorize(ctx, manage=False):
+    async def authorize(ctx, manage=False, *, requires_chat=None):
         if ctx.guild_id != guild_id or ctx.channel_id not in routes:
             await ctx.respond('Use this in a configured Lounge queue channel.', ephemeral=True)
             return False
@@ -260,10 +263,13 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         if manage and not can_manage(ctx):
             await ctx.respond('Reporter or staff permission required.', ephemeral=True)
             return False
+        if requires_chat and chat_restricted(ctx.author):
+            await ctx.respond(requires_chat, ephemeral=True)
+            return False
         return True
 
-    async def execute(ctx, call, *args, manage=False, public=False, component=False, **kwargs):
-        if not await authorize(ctx, manage):
+    async def execute(ctx, call, *args, manage=False, public=False, component=False, requires_chat=None, **kwargs):
+        if not await authorize(ctx, manage, requires_chat=requires_chat):
             return None
         defer_options = {'invisible':False} if component else {}
         await ctx.defer(ephemeral=not public,**defer_options)
@@ -318,6 +324,8 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         kwargs = {'expected_queue_id':expected_queue_id} if expected_queue_id is not None else {}
         if can_host:
             kwargs['can_host']=True
+            kwargs['requires_chat']=('While chat is restricted, use Can and let another player host '
+                                     'and share the room code.')
         state = await execute(ctx, queues.join, ctx.author.id,component=component,**kwargs)
         if state is None:
             return
@@ -340,7 +348,12 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             standby = len(players)-ROOM_SIZE
             text = f"{player_name} has joined the standby list{host_note} -- {standby} waiting"
         drop_command = f'/{command_prefix}drop' if lab else '/d'
-        text += f"\nYou can `{drop_command}` in {DROP_DELAY_SECONDS} seconds."
+        if index < ROOM_SIZE and state['state']=='full':
+            text += '\nThe lineup is now locked. Ask a Reporter or staff member to arrange a substitute.'
+        elif index < ROOM_SIZE:
+            text += f"\nYou can `{drop_command}` in {DROP_DELAY_SECONDS} seconds if the queue is still open."
+        else:
+            text += f"\nYou can `{drop_command}` in {DROP_DELAY_SECONDS} seconds."
         options = {'view':queue_buttons(state)} if state.get('auto_started') else {}
         await announce(ctx, text, 'You’re queued, but I could not post the announcement.', **options)
 
@@ -407,6 +420,20 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
             return await send(ctx,str(error))
         await send(ctx,f'You left your active mogi queue. You can rejoin in {REJOIN_DELAY_SECONDS} seconds.')
 
+    @group.command(name='checkin', description='Keep your waiting spot while chat is restricted')
+    async def checkin_command(ctx: discord.ApplicationContext):
+        if not await authorize(ctx):
+            return
+        if not chat_restricted(ctx.author):
+            return await ctx.respond('Post in the queue channel to keep your spot. Check-in is for players with restricted chat.',
+                                     ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        try:
+            await asyncio.to_thread(queues.checkin,ctx.channel_id,ctx.author.id)
+        except LabError as error:
+            return await send(ctx,str(error))
+        await send(ctx,'Checked in. Your waiting spot is unchanged.')
+
     @group.command(name='list', description='Show queued players, standby players and current MMR')
     async def lineup_command(ctx: discord.ApplicationContext):
         await lineup(ctx)
@@ -420,7 +447,8 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
     @group.command(name='notify', description='Ping up to 12 queued players (Reporter or staff)')
     async def notify_command(ctx: discord.ApplicationContext,
                              message: discord.Option(str, 'Optional message to queued players', max_length=400)=''):
-        state = await execute(ctx, queues.notify, manage=True, public=True)
+        requires_chat = ('Use notify without a custom message while chat is restricted.' if message.strip() else None)
+        state = await execute(ctx, queues.notify, manage=True, public=True, requires_chat=requires_chat)
         if state is not None:
             names, mentions = _player_mentions(state['players'])
             note = ': '+_safe(message) if message.strip() else ''
@@ -615,6 +643,7 @@ def register_mogi(bot, queues, guild_id, routes, restricted, can_manage, *, name
         (('canhost','ch'), can_host_command),
         (('drop','d'), drop_command),
         (('dropall','da'), drop_all_command),
+        (('checkin',), checkin_command),
         (('list','l'), lineup_command),
         (('queues','ml'), list_command),
         (('lineups','mllu'), lineups_command),
