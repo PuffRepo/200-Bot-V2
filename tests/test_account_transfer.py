@@ -1,11 +1,12 @@
 """Account transfer regressions against a temporary database with real workflows."""
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
 from v2.account_transfer import AccountTransfers
-from v2.countries import player_countries
+from v2.countries import player_countries, set_country
 from v2.flag_requests import FlagRequests
 from v2.lab_ratings import LabRatings
 from v2.lab_store import LabError, LabStore
@@ -18,6 +19,7 @@ from v2.statistics import read_player_statistics
 
 
 OLD, NEW, ACTOR = 12, 120, 900
+LEGACY = 13
 NAME = 'ねこ 🏁'
 REASON = 'Verified replacement Discord account'
 PROFILE = 'https://mkcentral.com/registry/players/profile?id='
@@ -53,12 +55,27 @@ class AccountTransferTest(unittest.TestCase):
         with self.store.connect() as db:
             return [tuple(row) for row in db.execute(sql, params)]
 
-    def preview(self, old=OLD, new=NEW):
+    def preview(self, old=OLD, new=NEW, *, replace=False):
+        if replace:
+            return self.transfers.preview(old, new, ACTOR, REASON, replace_unused_profile=True)
         return self.transfers.preview(old, new, ACTOR, REASON)
 
-    def transfer(self, digest=None):
-        return self.transfers.apply(OLD, NEW, ACTOR, REASON,
-                                    self.preview()['digest'] if digest is None else digest)
+    def transfer(self, digest=None, *, old=OLD, new=NEW, replace=False):
+        if digest is None:
+            digest = self.preview(old, new, replace=replace)['digest']
+        if replace:
+            return self.transfers.apply(old, new, ACTOR, REASON, digest, replace_unused_profile=True)
+        return self.transfers.apply(old, new, ACTOR, REASON, digest)
+
+    def seed_legacy_player(self):
+        with self.store.connect() as db:
+            db.execute("INSERT INTO players(user_id,name,verified_by) VALUES (?,'Legacy player',901)", (LEGACY,))
+            db.execute("INSERT INTO season_ratings(season,user_id,mmr,revision) VALUES ('S9',?,5372,9)", (LEGACY,))
+
+    def register_replacement(self, *, uid=NEW, mkc=9912, name='Replacement', country=''):
+        request = self.store.request_verify(uid, PROFILE + str(mkc))
+        self.store.review(request, 902, True, name, mkc_country=country)
+        return request
 
     def submit_table(self, reporter=OLD):
         scores = [100, 100, 90, 90, 85, 85, 80, 80, 70, 70, 67, 67]
@@ -151,6 +168,136 @@ class AccountTransferTest(unittest.TestCase):
             self.preview(old=11, new=OLD)
         with self.assertRaises(LabError):
             self.preview()
+
+    def test_replaces_unused_registration_only_when_explicitly_confirmed(self):
+        table_id = self.submit_table()
+        self.ratings.apply(table_id, OLD, self.ratings.preview(table_id, True)['digest'], True)
+        old_stats = self.ratings.player_statistics(OLD)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO players(user_id,name,verified_by) VALUES (?,'Replacement',902)", (NEW,))
+        with self.assertRaisesRegex(LabError, 'already has a Lounge profile'):
+            self.preview()
+        preview = self.preview(replace=True)
+        self.assertEqual(preview['replacement']['name'], 'Replacement')
+        self.assertEqual(preview['result_mkc_id'], 4712)
+        with self.assertRaises(LabError):
+            self.transfer(preview['digest'])
+        self.assertEqual(self.rows('SELECT name FROM players WHERE user_id=?', (NEW,)), [('Replacement',)])
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM account_transfers'), [(0,)])
+
+        self.transfer(preview['digest'], replace=True)
+        self.assertEqual(self.rows('SELECT user_id,name,mkc_id FROM players WHERE user_id IN (?,?)', (OLD, NEW)),
+                         [(NEW, NAME, 4712)])
+        self.assertEqual(self.ratings.player_statistics(NEW), old_stats)
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_verified_replacement_preserves_link_flag_and_verification_audit(self):
+        self.seed_legacy_player()
+        rejected = self.store.request_verify(NEW, PROFILE + '9999')
+        self.store.review(rejected, 903, False)
+        verified = self.register_replacement(country='GB')
+        preview = self.preview(old=LEGACY, replace=True)
+        self.assertEqual(preview['replacement']['mkc_id'], 9912)
+        self.assertEqual(preview['result_mkc_id'], 9912)
+
+        audit = self.transfer(preview['digest'], old=LEGACY, replace=True)
+        self.assertEqual(self.rows('SELECT name,mkc_id,verified_by FROM players WHERE user_id=?', (NEW,)),
+                         [('Legacy player', 9912, 901)])
+        self.assertEqual(self.rows('SELECT user_id,mmr,revision FROM season_ratings WHERE user_id=?', (NEW,)),
+                         [(NEW, 5372, 9)])
+        self.assertEqual(self.rows('SELECT id,status,reviewer_id FROM requests WHERE user_id=? ORDER BY id', (NEW,)),
+                         [(rejected, 'rejected', 903), (verified, 'approved', 902)])
+        with self.store.connect() as db:
+            self.assertEqual(player_countries(db)[NEW], 'GB')
+        self.assertEqual(self.rows('SELECT actor_id,after_code FROM player_country_audit WHERE user_id=?', (NEW,)),
+                         [(902, 'GB')])
+        archive = json.loads(self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))[0][0])
+        self.assertEqual((archive['user_id'], archive['name'], archive['mkc_id'], archive['verified_by']),
+                         (NEW, 'Replacement', 9912, 902))
+        self.assertEqual({request['id'] for request in archive['verification_requests']}, {rejected, verified})
+        self.assertEqual(archive['country']['country_code'], 'GB')
+        self.assertEqual(archive['country_audit'][0]['after_code'], 'GB')
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_original_explicit_flag_clear_wins_over_automatic_replacement_flag(self):
+        self.seed_legacy_player()
+        set_country(self.store, LEGACY, '-', 901, 'Player chose to hide the flag')
+        self.register_replacement(country='GB')
+        audit = self.transfer(old=LEGACY, replace=True)
+        with self.store.connect() as db:
+            self.assertEqual(player_countries(db)[NEW], '')
+        self.assertEqual(self.rows('SELECT actor_id,after_code FROM player_country_audit WHERE user_id=?', (NEW,)),
+                         [(901, '')])
+        archive = json.loads(self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))[0][0])
+        self.assertEqual(archive['country']['country_code'], 'GB')
+
+    def test_distinct_verified_mkc_links_require_staff_review(self):
+        self.register_replacement()
+        with self.assertRaisesRegex(LabError, 'MKCentral'):
+            self.preview(replace=True)
+        self.assertEqual(self.rows('SELECT user_id,mkc_id FROM players WHERE user_id IN (?,?) ORDER BY user_id', (OLD, NEW)),
+                         [(OLD, 4712), (NEW, 9912)])
+
+    def test_replacement_mkc_link_requires_matching_verification_evidence(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        with self.store.connect() as db:
+            db.execute('UPDATE players SET mkc_id=9932 WHERE user_id=?', (NEW,))
+        with self.assertRaisesRegex(LabError, 'MKCentral.*matching approval'):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_rejects_replacement_with_previous_season_rating_penalty_or_edited_flag(self):
+        self.seed_legacy_player()
+        for offset in range(3):
+            self.register_replacement(uid=NEW + offset, mkc=9912 + offset, name=f'Replacement {offset}')
+        with self.store.connect() as db:
+            db.execute("INSERT INTO season_ratings(season,user_id,mmr) VALUES ('S8',?,4568)", (NEW,))
+        self.moderation.strike(901, NEW + 1, 10, 'Conduct issue', 'prior-penalty')
+        set_country(self.store, NEW + 2, 'GB', 901, 'Requested country change')
+        for dest in range(NEW, NEW + 3):
+            with self.subTest(destination=dest), self.assertRaises(LabError):
+                self.preview(old=LEGACY, new=dest, replace=True)
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM account_transfers'), [(0,)])
+
+    def test_replacement_change_after_preview_requires_new_confirmation(self):
+        self.seed_legacy_player()
+        self.register_replacement(country='GB')
+        digest = self.preview(old=LEGACY, replace=True)['digest']
+        with self.store.connect() as db:
+            db.execute("UPDATE players SET name='Changed replacement' WHERE user_id=?", (NEW,))
+        with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
+            self.transfer(digest, old=LEGACY, replace=True)
+        self.assertEqual(self.rows('SELECT name FROM players WHERE user_id=?', (NEW,)), [('Changed replacement',)])
+        self.assertNotEqual(self.preview(old=LEGACY, replace=True)['digest'], digest)
+
+    def test_audit_failure_restores_both_profiles_including_automatic_flag(self):
+        self.seed_legacy_player()
+        self.register_replacement(country='GB')
+        players = self.rows('SELECT * FROM players')
+        countries = self.rows('SELECT * FROM player_countries')
+        country_audit = self.rows('SELECT * FROM player_country_audit')
+        with self.store.connect() as db:
+            db.execute("""CREATE TRIGGER fail_transfer_audit BEFORE INSERT ON account_transfers
+                          BEGIN SELECT RAISE(ABORT,'audit unavailable'); END""")
+        with self.assertRaises((sqlite3.IntegrityError, LabError)):
+            self.transfer(old=LEGACY, replace=True)
+        self.assertEqual(self.rows('SELECT * FROM players'), players)
+        self.assertEqual(self.rows('SELECT * FROM player_countries'), countries)
+        self.assertEqual(self.rows('SELECT * FROM player_country_audit'), country_audit)
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_existing_transfer_audit_can_be_reopened_after_schema_upgrade(self):
+        audit = self.transfer()
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE account_transfers DROP COLUMN replaced_registration_json')
+
+        for _ in range(2):
+            AccountTransfers(self.store)
+            self.assertEqual(self.rows('''SELECT id,old_user_id,new_user_id,actor_id,reason,cleanup_pending,
+                                                  replaced_registration_json FROM account_transfers'''),
+                             [(audit, OLD, NEW, ACTOR, REASON, 1, None)])
+        with self.assertRaisesRegex(LabError, 'retired'):
+            self.store.request_verify(OLD, PROFILE + '9912')
 
     def test_requests_on_either_account_must_be_closed_first(self):
         verification = self.store.request_verify(NEW, PROFILE + '9912')

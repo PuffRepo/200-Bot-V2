@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from v2.account_identity import is_retired, same_player
+from v2.countries import country_code, player_countries
 from v2.lab_store import LabError
 
 
@@ -45,6 +46,7 @@ class AccountTransfers:
     def __init__(self, store):
         self.store = store
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('''CREATE TABLE IF NOT EXISTS account_transfers (
                               id INTEGER PRIMARY KEY,
                               old_user_id INTEGER NOT NULL UNIQUE,
@@ -54,10 +56,43 @@ class AccountTransfers:
                               created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                               cleanup_pending INTEGER NOT NULL DEFAULT 1 CHECK (cleanup_pending IN (0,1)),
                               cleanup_error TEXT,
+                              replaced_registration_json TEXT,
                               CHECK (old_user_id!=new_user_id)
                           )''')
+            if 'replaced_registration_json' not in {row['name'] for row in db.execute('PRAGMA table_info(account_transfers)')}:
+                db.execute('ALTER TABLE account_transfers ADD COLUMN replaced_registration_json TEXT')
 
-    def _plan(self, db, old, new, actor, reason):
+    @staticmethod
+    def _replacement_registration(db, player):
+        """Allow a registration and its original verification metadata only."""
+        user_id, mkc_id = player['user_id'], player['mkc_id']
+        requests = [dict(row) for row in db.execute(
+            'SELECT * FROM requests WHERE user_id=? ORDER BY id', (user_id,))]
+        if any(row['kind'] != 'verify' for row in requests):
+            raise LabError('The new account has name change history; staff must review it before transferring.')
+        reviewer = player['verified_by']
+        if mkc_id is not None and (type(mkc_id) is not int or mkc_id <= 0 or not any(
+                row['status'] == 'approved' and row['value'] == str(mkc_id)
+                and row['reviewer_id'] == reviewer for row in requests)):
+            raise LabError('The new account’s MKCentral link has no matching approval. Staff must verify it before transferring.')
+
+        country = db.execute('SELECT * FROM player_countries WHERE user_id=?', (user_id,)).fetchone()
+        country_audit = [dict(row) for row in db.execute(
+            'SELECT * FROM player_country_audit WHERE user_id=? ORDER BY id', (user_id,))]
+        if country is not None or country_audit:
+            reason = f'MKCentral verification: https://mkcentral.com/registry/players/profile?id={mkc_id}'
+            code = country['country_code'] if country is not None else ''
+            if (country is None or not code or code != country_code(code) or mkc_id is None
+                    or country['actor_id'] != reviewer or country['reason'] != reason
+                    or len(country_audit) != 1 or country_audit[0]['before_code'] != ''
+                    or country_audit[0]['after_code'] != code or country_audit[0]['actor_id'] != reviewer
+                    or country_audit[0]['reason'] != reason):
+                raise LabError('The new account has flag history beyond its initial verification; staff must review it before transferring.')
+
+        return dict(player, verification_requests=requests,
+                    country=dict(country) if country is not None else None, country_audit=country_audit)
+
+    def _plan(self, db, old, new, actor, reason, replace_unused_profile):
         if any(type(uid) is not int or not 0<uid<2**63 for uid in (old,new,actor)):
             raise LabError('Use valid positive Discord user IDs.')
         if old==new:
@@ -71,10 +106,13 @@ class AccountTransfers:
         player=db.execute('SELECT name,mkc_id FROM players WHERE user_id=?',(old,)).fetchone()
         if not player:
             raise LabError('The old Discord account is not currently registered.')
-        if db.execute('SELECT 1 FROM players WHERE user_id=?',(new,)).fetchone():
-            raise LabError('The new account already has a Lounge profile; profiles cannot be merged.')
+        destination=db.execute('SELECT * FROM players WHERE user_id=?',(new,)).fetchone()
+        if destination is not None and replace_unused_profile is not True:
+            raise LabError('The new account already has a Lounge profile. Use “replace_unused_profile” only for an unused registration.')
         if is_retired(db,new):
             raise LabError('The new account was previously retired by a transfer.')
+        if destination is not None and db.execute('SELECT 1 FROM account_transfers WHERE new_user_id=?',(new,)).fetchone():
+            raise LabError('The new account already received a transfer; staff must review its history first.')
         if db.execute('SELECT 1 FROM account_transfers WHERE new_user_id=? AND cleanup_pending=1',(old,)).fetchone():
             raise LabError('Finish the previous transfer’s Discord role cleanup first.')
 
@@ -89,8 +127,31 @@ class AccountTransfers:
             # replacement account; they cannot grant access or collide.
             if table not in tables or table=='requests':
                 continue
+            if destination is not None and table in ('player_countries','player_country_audit'):
+                continue  # Examined below with the original verification evidence.
             if db.execute(f'SELECT 1 FROM {table} WHERE {column}=?',(new,)).fetchone():
                 raise LabError('The new account already has Lounge history; staff must review it before transferring.')
+
+        replacement=None
+        result_mkc_id=player['mkc_id']
+        carry_replacement_country=False
+        if destination is not None:
+            if ('mogi_inactive_removals' in tables and db.execute(
+                    'SELECT 1 FROM mogi_inactive_removals WHERE user_id=?', (new,)).fetchone()):
+                raise LabError('The new account already has Mogi queue history; staff must review it before transferring.')
+            if (result_mkc_id is not None and destination['mkc_id'] is not None
+                    and result_mkc_id != destination['mkc_id']):
+                raise LabError('These accounts have different MKCentral profile IDs. Staff must resolve that identity conflict first.')
+            replacement=self._replacement_registration(db,destination)
+            if result_mkc_id is None:
+                result_mkc_id=destination['mkc_id']
+            if replacement['country'] is not None:
+                # An imported flag, explicit clear, or other source flag history
+                # must take precedence over the replacement's automatic flag.
+                carry_replacement_country=(
+                    not db.execute('SELECT 1 FROM player_countries WHERE user_id=?',(old,)).fetchone()
+                    and not db.execute('SELECT 1 FROM player_country_audit WHERE user_id=?',(old,)).fetchone()
+                    and not player_countries(db).get(old))
 
         season=db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
         if 'mogi_players' in tables:
@@ -122,6 +183,8 @@ class AccountTransfers:
             if (row['season']==season and row['status'] in ('pending','validated')
                     and (old in ids or row['reporter_id'] in (old,new))):
                 raise LabError('Finish or cancel the pending table for these accounts first.')
+            if destination is not None and row['reporter_id']==new:
+                raise LabError('The new account already has table reporting history; staff must review it before transferring.')
             if old in ids:
                 participant_updates.append((json.dumps([new if uid==old else uid for uid in ids]),row['id']))
 
@@ -149,27 +212,40 @@ class AccountTransfers:
         ).fetchone() if 'member_restrictions' in tables else None
         snapshot=dict(old_user_id=old,new_user_id=new,actor_id=actor,reason=reason,
                       name=player['name'],mkc_id=player['mkc_id'],
+                      replacement=replacement,result_mkc_id=result_mkc_id,
+                      carry_replacement_country=carry_replacement_country,
                       managed_loungeless=restriction is not None,
                       requires_loungeless=bool(restriction and restriction['active']))
         snapshot['digest']=hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
         return snapshot,tables,participant_updates,team_updates
 
-    def preview(self, old_user_id, new_user_id, actor_id, reason):
+    def preview(self, old_user_id, new_user_id, actor_id, reason, *, replace_unused_profile=False):
         with self.store.connect() as db:
             db.execute('BEGIN')
-            preview,_,_,_=self._plan(db,old_user_id,new_user_id,actor_id,reason)
+            preview,_,_,_=self._plan(db,old_user_id,new_user_id,actor_id,reason,replace_unused_profile)
             return preview
 
-    def apply(self, old_user_id, new_user_id, actor_id, reason, digest):
+    def apply(self, old_user_id, new_user_id, actor_id, reason, digest, *, replace_unused_profile=False):
         old,new=old_user_id,new_user_id
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            preview,tables,participant_updates,team_updates=self._plan(db,old,new,actor_id,reason)
+            preview,tables,participant_updates,team_updates=self._plan(db,old,new,actor_id,reason,replace_unused_profile)
             if preview['digest']!=digest:
-                raise LabError('The player or restrictions changed; open a fresh transfer preview.')
+                raise LabError('The registration or restrictions changed; open a fresh transfer preview.')
 
             db.execute('PRAGMA defer_foreign_keys=ON')
-            db.execute('UPDATE players SET user_id=? WHERE user_id=?',(new,old))
+            replacement=preview['replacement']
+            if replacement is not None:
+                if replacement['country'] is not None and not preview['carry_replacement_country']:
+                    db.execute('DELETE FROM player_country_audit WHERE user_id=?',(new,))
+                    db.execute('DELETE FROM player_countries WHERE user_id=?',(new,))
+                # Retain the replacement's completed verification requests.
+                # Its registered name and flag evidence also go in the audit.
+                db.execute('DELETE FROM players WHERE user_id=?',(new,))
+            if preview['result_mkc_id'] != preview['mkc_id']:
+                db.execute('UPDATE players SET user_id=?,mkc_id=? WHERE user_id=?',(new,preview['result_mkc_id'],old))
+            else:
+                db.execute('UPDATE players SET user_id=? WHERE user_id=?',(new,old))
             for table,column in PLAYER_COLUMNS:
                 if table in tables:
                     db.execute(f'UPDATE {table} SET {column}=? WHERE {column}=?',(new,old))
@@ -184,8 +260,10 @@ class AccountTransfers:
                 db.execute("""INSERT INTO member_sync_jobs(user_id) VALUES (?)
                               ON CONFLICT(user_id) DO UPDATE SET pending=1,last_error=NULL,
                                   generation=member_sync_jobs.generation+1,updated_at=CURRENT_TIMESTAMP""",(new,))
-            transfer=db.execute('''INSERT INTO account_transfers(old_user_id,new_user_id,actor_id,reason,cleanup_pending)
-                                   VALUES (?,?,?,?,?)''',(old,new,actor_id,preview['reason'],int('member_sync_jobs' in tables)))
+            transfer=db.execute('''INSERT INTO account_transfers(old_user_id,new_user_id,actor_id,reason,
+                                                                cleanup_pending,replaced_registration_json)
+                                   VALUES (?,?,?,?,?,?)''',(old,new,actor_id,preview['reason'],int('member_sync_jobs' in tables),
+                                   json.dumps(replacement,ensure_ascii=False,sort_keys=True) if replacement is not None else None))
             if db.execute('PRAGMA foreign_key_check').fetchone():
                 raise LabError('The transfer failed database validation; no changes were made.')
             return transfer.lastrowid

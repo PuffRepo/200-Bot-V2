@@ -1,6 +1,6 @@
 # Move a Lounge profile to another Discord account
 
-1. Privately verify that both accounts belong to the same player and that they control the new account. The old account may have left the server. Have the new account join first; it must be an unregistered human member. Do not run `/verify` on it. This command cannot merge profiles.
+1. Privately verify that both accounts belong to the same player and that they control the new account. The old account may have left the server. Have the new account join first. If it hasn't registered yet, have the player wait for the transfer before running `/verify`.
 2. Wait for any active mogi or pending table for either account to finish, and resolve pending verification, name, or flag requests and blocking results disputes or corrections. Before transferring, make sure any existing **Loungeless** or **Chat Restricted** roles that apply to the player are in place on the new account. If the old account has already left, check staff records for restrictions assigned manually in Discord.
 3. In the configured debug channel, a staff member with a configured staff role or **Manage Server** runs:
 
@@ -8,8 +8,12 @@
    /change_discord_account old_discord_id:<old numeric ID> new_account:@NewAccount reason:<why>
    ```
 
-   Opening the private preview makes no changes. Check both IDs, then click **Confirm same player**. Only the staff member who opened the preview can confirm.
+   If the new account already verified but hasn't played, add `replace_unused_profile:True`. The bot checks both accounts before showing the preview. It can replace a registration with no independent play or moderation history; it cannot merge two active profiles. If the new profile has saved match or rating history, restrictions, manual flag changes, a conflicting MKCentral link, or other records that block the transfer, leave both accounts in place and review the rejection with staff.
+
+   Opening the private preview makes no changes. Check the Discord IDs, the name that will stay, and the MKCentral link shown, then click **Confirm same player**. Only the staff member who opened the preview can confirm.
 
 The transfer keeps the player's verification, match history, MMR, flag, strikes, and saved Lounge restrictions together. The website picks up the change on its next refresh. The bot removes its managed Lounge rank and verification roles from the old account and syncs the new account's managed roles and nickname. Staff, Reporter, and other Discord permissions are not copied.
+
+When replacing an unused registration, the original Lounge name and statistics stay. If the original profile has no MKCentral link, the transfer can keep the link verified on the new account, along with its automatic MKCentral flag if the original profile has no saved flag preference. The bot keeps an audit record of the replaced registration.
 
 If the bot says Discord cleanup or synchronization is pending, the transfer is already saved. Staff can retry with `/fix_roles member:@NewAccount` after addressing any Discord permissions or role hierarchy issue. Do not run the transfer again.
