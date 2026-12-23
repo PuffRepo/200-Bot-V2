@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 
 from v2.account_identity import is_retired, same_player
 from v2.countries import country_code, player_countries
@@ -192,8 +193,8 @@ class AccountTransfers:
                 continue
             if destination is not None and table in ('player_countries','player_country_audit'):
                 continue  # Examined below with the original verification evidence.
-            if reversed_history is not None and table in ('season_ratings','rating_events',*ROOM_HISTORY_TABLES):
-                continue  # Only the reviewed reversed results and closed rooms may remain.
+            if reversed_history is not None and table in ('season_ratings','rating_events',*ROOM_HISTORY_TABLES,'mogi_rejoin_delays'):
+                continue  # Reviewed reversals, saved rooms and expired cooldowns are checked below.
             if db.execute(f'SELECT 1 FROM {table} WHERE {column}=?',(new,)).fetchone():
                 raise LabError('The new account already has Lounge history; staff must review it before transferring.')
 
@@ -201,7 +202,7 @@ class AccountTransfers:
         result_mkc_id=player['mkc_id']
         carry_replacement_country=False
         if destination is not None:
-            if ('mogi_inactive_removals' in tables and db.execute(
+            if (reversed_history is None and 'mogi_inactive_removals' in tables and db.execute(
                     'SELECT 1 FROM mogi_inactive_removals WHERE user_id=?', (new,)).fetchone()):
                 raise LabError('The new account already has Mogi queue history; staff must review it before transferring.')
             if (result_mkc_id is not None and destination['mkc_id'] is not None
@@ -304,17 +305,35 @@ class AccountTransfers:
         if reversed_history is not None:
             if rooms[old]&rooms[new]:
                 raise LabError('Both accounts appear in the same saved Mogi room. Staff must review it before transferring.')
+            # A removal notice is not a roster seat and can outlive that seat in
+            # an open queue. Keep its recipient and let the worker deliver it.
+            removals=[]
+            if 'mogi_inactive_removals' in tables:
+                removals=[dict(row) for row in db.execute(
+                    'SELECT id,queue_id,user_id FROM mogi_inactive_removals WHERE user_id=? ORDER BY id', (new,))]
+            queue_ids=sorted(rooms[new])
             closed_rooms=[]
-            for queue_id in sorted(rooms[new]):
+            for queue_id in queue_ids:
                 room=db.execute('''SELECT q.id,q.season,q.state,h.queue_id AS handoff,h.finished_at
                                    FROM mogi_queues q LEFT JOIN mogi_room_handoffs h ON q.id=h.queue_id
                                    WHERE q.id=?''', (queue_id,)).fetchone()
                 if room is None or room['state']!='closed' or (room['handoff'] is not None and room['finished_at'] is None):
                     raise LabError('Wait for the active Mogi queue or room to finish before transferring.')
                 closed_rooms.append(dict(room))
-            reversed_history['queue_ids']=sorted(rooms[new])
+            expired_rejoin_delays=[]
+            if 'mogi_rejoin_delays' in tables:
+                expired_rejoin_delays=[dict(row) for row in db.execute(
+                    'SELECT season,user_id,rejoin_after FROM mogi_rejoin_delays WHERE user_id=? ORDER BY season', (new,))]
+                now=time.time()
+                if any(type(row['rejoin_after']) not in (int,float) or not 0<=row['rejoin_after']<=now
+                       for row in expired_rejoin_delays):
+                    raise LabError('Wait for the new account’s Mogi rejoin cooldown to expire before transferring.')
+            reversed_history['queue_ids']=queue_ids
+            reversed_history['inactive_removal_ids']=[row['id'] for row in removals]
+            reversed_history['expired_rejoin_delays']=expired_rejoin_delays
             history_evidence.update(participants=reversed_participants, room_rows=room_evidence,
-                                    saved_rosters=saved_rosters, closed_rooms=closed_rooms)
+                                    saved_rosters=saved_rosters, closed_rooms=closed_rooms,
+                                    inactive_removals=removals, expired_rejoin_delays=expired_rejoin_delays)
             reversed_history['fingerprint']=hashlib.sha256(json.dumps(history_evidence,sort_keys=True).encode()).hexdigest()
 
         restriction=db.execute(
@@ -350,10 +369,14 @@ class AccountTransfers:
                 if replacement['country'] is not None and not preview['carry_replacement_country']:
                     db.execute('DELETE FROM player_country_audit WHERE user_id=?',(new,))
                     db.execute('DELETE FROM player_countries WHERE user_id=?',(new,))
-                if replacement['reversed_history'] is not None:
+                reversed_history=replacement['reversed_history']
+                if reversed_history is not None:
                     # Its reversed result ledger and closed rooms already use the
-                    # destination ID. Only the archived, unrated snapshot is removed.
+                    # destination ID. Remove only archived, unused snapshot data.
                     db.execute('DELETE FROM season_ratings WHERE user_id=? AND mmr IS NULL',(new,))
+                    if reversed_history['expired_rejoin_delays']:
+                        db.executemany('DELETE FROM mogi_rejoin_delays WHERE season=? AND user_id=? AND rejoin_after=?',
+                                       [(row['season'],new,row['rejoin_after']) for row in reversed_history['expired_rejoin_delays']])
                 # Retain the replacement's completed verification requests.
                 # Its registered name and flag evidence also go in the audit.
                 db.execute('DELETE FROM players WHERE user_id=?',(new,))
