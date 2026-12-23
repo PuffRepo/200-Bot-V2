@@ -699,7 +699,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 plan_transfer=transfers.preview
                 def preview_with_reversed_history(*args,**kwargs):
                     plan=plan_transfer(*args,**kwargs)
-                    plan['replacement']['reversed_history']={'table_ids':list(range(41,51)),'queue_ids':[17,18]}
+                    plan['replacement']['reversed_history']={'table_ids':list(range(41,51)),'queue_ids':[17,18],'cancelled_table_ids':[40]}
                     return plan
                 with patch.object(transfers,'preview',side_effect=preview_with_reversed_history):
                     await callback(ctx,'101',new_member,explanation,replace_unused_profile=True)
@@ -709,6 +709,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Registration to replace: **New Racer**',reversed_message.args[0])
                 self.assertIn('Reversed tables (10): `#41`',reversed_message.args[0])
                 self.assertIn('`#48`, and 2 more. Closed mogis: 2',reversed_message.args[0])
+                self.assertIn('Cancelled, unrated tables kept (1): `#40`',reversed_message.args[0])
                 self.assertNotIn('`#49`',reversed_message.args[0])
                 self.assertIn('The original profile’s MMR stays in place.',reversed_message.args[0])
                 apply.assert_not_called()

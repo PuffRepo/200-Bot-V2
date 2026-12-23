@@ -179,6 +179,22 @@ class AccountTransfers:
         return (dict(table_ids=[event['table_id'] for event in events], queue_ids=[], season_ratings=ratings),
                 dict(events=events, correction_chain=[chains[table_id] for table_id in sorted(chains)]))
 
+    @staticmethod
+    def _cancelled_routine_table(db, row, season):
+        if row['season']!=season or row['status']!='rejected' or row['replaces_table_id'] is not None:
+            return None
+        cancellation=db.execute('''SELECT c.* FROM table_cancellations c WHERE c.table_id=?
+                                   AND NOT EXISTS (SELECT 1 FROM tables t WHERE t.replaces_table_id=c.table_id)
+                                   AND NOT EXISTS (SELECT 1 FROM rating_applications a WHERE a.table_id=c.table_id)
+                                   AND NOT EXISTS (SELECT 1 FROM rating_events e WHERE e.table_id=c.table_id)''',
+                                (row['id'],)).fetchone()
+        if cancellation is None:
+            return None
+        # Preserve the original submission and cancellation; only fingerprint
+        # the full saved evidence so a changed row must be reviewed again.
+        table=db.execute('SELECT * FROM tables WHERE id=?',(row['id'],)).fetchone()
+        return dict(table=dict(table),cancellation=dict(cancellation))
+
     def _plan(self, db, old, new, actor, reason, replace_unused_profile, review_flag_history):
         if any(type(uid) is not int or not 0<uid<2**63 for uid in (old,new,actor)):
             raise LabError('Use valid positive Discord user IDs.')
@@ -278,16 +294,22 @@ class AccountTransfers:
         participant_updates=[]
         reversed_ids=set(reversed_history['table_ids']) if reversed_history is not None else set()
         reversed_participants={}
-        for row in db.execute('SELECT id,season,status,reporter_id,participant_ids FROM tables'):
+        cancelled_tables={}
+        for row in db.execute('SELECT id,season,status,reporter_id,participant_ids,replaces_table_id FROM tables'):
             ids=_json(row['participant_ids'],list) if row['participant_ids'] is not None else []
             if new in ids:
                 if row['id'] not in reversed_ids:
                     if reversed_history is None:
                         raise LabError('The new account already appears in a saved table.')
-                    raise LabError('The new account already appears in a saved table outside the reviewed reversals.')
+                    cancellation=self._cancelled_routine_table(db,row,season)
+                    if cancellation is None:
+                        raise LabError('The new account already appears in a saved table outside the reviewed reversals. '
+                                       f'Staff must review table #{row["id"]} before transferring.')
+                    cancelled_tables[row['id']]=cancellation
+                else:
+                    reversed_participants[row['id']]=ids
                 if old in ids or ids.count(new)!=1:
                     raise LabError('The saved table would repeat a player after transfer. Staff must review it first.')
-                reversed_participants[row['id']]=ids
             if (row['season']==season and row['status'] in ('pending','validated')
                     and (old in ids or row['reporter_id'] in (old,new))):
                 raise LabError('Finish or cancel the pending table for these accounts first.')
@@ -365,9 +387,11 @@ class AccountTransfers:
             reversed_history['queue_ids']=queue_ids
             reversed_history['inactive_removal_ids']=[row['id'] for row in removals]
             reversed_history['expired_rejoin_delays']=expired_rejoin_delays
+            reversed_history['cancelled_table_ids']=sorted(cancelled_tables)
             history_evidence.update(participants=reversed_participants, room_rows=room_evidence,
                                     saved_rosters=saved_rosters, closed_rooms=closed_rooms,
-                                    inactive_removals=removals, expired_rejoin_delays=expired_rejoin_delays)
+                                    inactive_removals=removals, expired_rejoin_delays=expired_rejoin_delays,
+                                    cancelled_tables=cancelled_tables)
             reversed_history['fingerprint']=hashlib.sha256(json.dumps(history_evidence,sort_keys=True).encode()).hexdigest()
 
         restriction=db.execute(
