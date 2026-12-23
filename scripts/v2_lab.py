@@ -734,6 +734,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         old_discord_id:discord.Option(str,'Old Discord user ID (Copy User ID)',max_length=24),
         new_account:discord.Option(discord.Member,'Replacement account already in this server'),
         reason:discord.Option(str,'Reason for the transfer',min_length=1,max_length=200),
+        replace_unused_profile:discord.Option(bool,'Allow replacing the new account’s unused Lounge registration')=False,
     ):
         def transfer_staff(context):
             return context.channel_id==DEBUG_CHANNEL_ID and staff(context)
@@ -787,11 +788,23 @@ async def serve_lab(token: str, runtime=None) -> int:
                 raise LabError('Give the new account these restriction roles before transferring: '+', '.join(required)+'.')
 
         async def refresh():
-            result=await asyncio.to_thread(account_transfers.preview,old_id,new_id,actor_id,reason)
+            result=await asyncio.to_thread(account_transfers.preview,old_id,new_id,actor_id,reason,
+                                           replace_unused_profile=replace_unused_profile)
             await check_members(result)
             name=discord.utils.escape_markdown(discord.utils.escape_mentions(result['name']))
+            replacement=result['replacement']
+            replacement_note=''
+            if replacement is not None:
+                replacement_name=discord.utils.escape_markdown(discord.utils.escape_mentions(replacement['name']))
+                replaced_mkc=f"`{replacement['mkc_id']}`" if replacement['mkc_id'] else 'none'
+                result_mkc=f"`{result['result_mkc_id']}`" if result['result_mkc_id'] else 'none'
+                replacement_note=(f'Unused registration to replace: **{replacement_name}** (MKCentral ID: {replaced_mkc}).\n'
+                                  f'Final Lounge name: **{name}**. Final MKCentral ID: {result_mkc}.\n')
+                if result['carry_replacement_country']:
+                    replacement_note+=f"The replacement’s automatic MKCentral flag (`{replacement['country']['country_code']}`) will carry over.\n"
             result['content']=(f'**Transfer {name} to a replacement Discord account?**\n'
                 f'Old Discord ID: `{old_id}`\nNew account: <@{new_id}> (`{new_id}`)\n'
+                f'{replacement_note}'
                 'This keeps the player’s Lounge registration, history and penalties together. Unrelated Discord roles are not copied.\n'
                 'Confirm only after verifying both accounts belong to the same person and they control the new account. '
                 'Nothing has changed yet. This preview expires in five minutes.')
@@ -806,7 +819,8 @@ async def serve_lab(token: str, runtime=None) -> int:
                 if not authorized(interaction):
                     raise LabError('Only the authorized staff member who opened this preview can confirm.')
                 await check_members(reviewed)
-                transfer_id=await asyncio.to_thread(account_transfers.apply,old_id,new_id,actor_id,reason,reviewed['digest'])
+                transfer_id=await asyncio.to_thread(account_transfers.apply,old_id,new_id,actor_id,reason,reviewed['digest'],
+                                                   replace_unused_profile=replace_unused_profile)
 
             prefix=f'Account transfer #{transfer_id} saved. '
             retry=f' Staff can use /{command_name("v2fixroles")} to retry; do not transfer again.'

@@ -583,11 +583,13 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(options['old_discord_id'].input_type,discord.SlashCommandOptionType.string)
             self.assertEqual(options['new_account'].input_type,discord.SlashCommandOptionType.user)
             self.assertTrue(options['reason'].required)
+            self.assertEqual(options['replace_unused_profile'].input_type,discord.SlashCommandOptionType.boolean)
+            self.assertFalse(options['replace_unused_profile'].required)
             callback=command.callback
             closure=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
             store,members,transfers=(closure[key] for key in ('store','members','account_transfers'))
             with store.connect() as db:
-                db.execute("INSERT INTO players(user_id,mkc_id,name,verified_by) VALUES(101,303,'Lounge Racer',999)")
+                db.execute("INSERT INTO players(user_id,name,verified_by) VALUES(101,'Lounge Racer',999)")
 
             guild_id=runtime['guild_id']
             debug=runtime['channels']['debug']
@@ -618,9 +620,9 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 await callback(ctx,'101',new_member,explanation)
 
             apply_transfer=transfers.apply
-            def apply_while_member_sync_paused(*args):
+            def apply_while_member_sync_paused(*args,**kwargs):
                 self.assertTrue(members.lock.locked())
-                return apply_transfer(*args)
+                return apply_transfer(*args,**kwargs)
             async def drain_after_release():
                 self.assertFalse(members.lock.locked())
 
@@ -684,12 +686,22 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 await open_preview()
                 self.assertIn('Give the new account these restriction roles before transferring: Loungeless.',ctx.followup.send.call_args.args[0])
                 new_member.roles=restriction_roles
+                registration=store.request_verify(202,'https://mkcentral.com/registry/players/profile?id=303')
+                store.review(registration,998,True,'New Racer',mkc_country='JP')
                 await open_preview()
+                self.assertIn('already has a Lounge profile',ctx.followup.send.call_args.args[0])
+                await callback(ctx,'101',new_member,explanation,replace_unused_profile=True)
+                replacement_message=ctx.followup.send.call_args
+                self.assertTrue(replacement_message.kwargs['ephemeral'])
+                self.assertIn('Unused registration to replace: **New Racer**',replacement_message.args[0])
+                self.assertIn('Final Lounge name: **Lounge Racer**. Final MKCentral ID: `303`',replacement_message.args[0])
+                self.assertIn('automatic MKCentral flag (`JP`) will carry over',replacement_message.args[0])
                 view=ctx.followup.send.call_args.kwargs['view']
                 self.addCleanup(view.stop)
                 await view.children[0].callback(interaction)
                 apply.assert_called_once()
                 self.assertEqual(apply.call_args.args[:4],(101,202,999,explanation))
+                self.assertIs(apply.call_args.kwargs['replace_unused_profile'],True)
                 drain.assert_awaited_once()
                 result=interaction.edit_original_response.call_args.kwargs['content']
                 self.assertIn('Account transfer #',result)
@@ -697,7 +709,9 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 await view.children[0].callback(interaction)
                 apply.assert_called_once()
                 with store.connect() as db:
-                    self.assertEqual(db.execute('SELECT user_id FROM players').fetchone()[0],202)
+                    players=db.execute('SELECT user_id,name,mkc_id FROM players').fetchall()
+                    self.assertEqual([tuple(player) for player in players],[(202,'Lounge Racer',303)])
+                    self.assertEqual(tuple(db.execute('SELECT user_id,country_code FROM player_countries').fetchone()),(202,'JP'))
 
         await self.construct('production',exercise)
 
