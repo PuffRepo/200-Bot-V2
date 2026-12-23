@@ -8,7 +8,9 @@
    /change_discord_account old_discord_id:<old numeric ID> new_account:@NewAccount reason:<why>
    ```
 
-   If the new account already verified, add `replace_unused_profile:True`. The bot can replace an unused registration, or one whose only results were reversed through completed corrections and no longer count toward its MMR. For that second case, its Mogi rooms must be closed and finished. Applied results, remaining ratings, active queues, overlapping rosters, restrictions, manual flag changes, and a conflicting MKCentral link can still block the transfer. If the bot refuses, leave both accounts in place and review the reason with staff.
+   If the new account already verified, add `replace_unused_profile:True`. The bot can replace an unused registration, or one whose only results were reversed through completed corrections and no longer count toward its MMR. For that second case, its Mogi rooms must be closed and finished. Applied results, remaining ratings, active queues, overlapping rosters, restrictions, and a conflicting MKCentral link can still block the transfer. If the bot refuses, leave both accounts in place and review the reason with staff.
+
+   If saved flag changes are the only blocker, check the replacement account’s flag history in staff records. Then use `review_flag_history:True` together with `replace_unused_profile:True`. This option applies to saved flag changes only; the checks for flag requests still apply. Check the final flag in the preview. The original profile’s saved flag choice, including a deliberate clear, takes priority. Otherwise, the replacement account’s valid saved choice can carry over. The flag history stays in the private transfer audit.
 
    Opening the private preview makes no changes. Check the Discord IDs, the name that will stay, and the MKCentral link. If applicable, check the reversed table IDs and the number of closed mogis against staff records. Then click **Confirm same player**. Only the staff member who opened the preview can confirm.
 

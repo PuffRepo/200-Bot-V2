@@ -56,17 +56,15 @@ class AccountTransferTest(unittest.TestCase):
         with self.store.connect() as db:
             return [tuple(row) for row in db.execute(sql, params)]
 
-    def preview(self, old=OLD, new=NEW, *, replace=False):
-        if replace:
-            return self.transfers.preview(old, new, ACTOR, REASON, replace_unused_profile=True)
-        return self.transfers.preview(old, new, ACTOR, REASON)
+    def preview(self, old=OLD, new=NEW, *, replace=False, review_flags=False):
+        return self.transfers.preview(old, new, ACTOR, REASON, replace_unused_profile=replace,
+                                      review_flag_history=review_flags)
 
-    def transfer(self, digest=None, *, old=OLD, new=NEW, replace=False):
+    def transfer(self, digest=None, *, old=OLD, new=NEW, replace=False, review_flags=False):
         if digest is None:
-            digest = self.preview(old, new, replace=replace)['digest']
-        if replace:
-            return self.transfers.apply(old, new, ACTOR, REASON, digest, replace_unused_profile=True)
-        return self.transfers.apply(old, new, ACTOR, REASON, digest)
+            digest = self.preview(old, new, replace=replace, review_flags=review_flags)['digest']
+        return self.transfers.apply(old, new, ACTOR, REASON, digest, replace_unused_profile=replace,
+                                    review_flag_history=review_flags)
 
     def seed_legacy_player(self):
         with self.store.connect() as db:
@@ -102,9 +100,9 @@ class AccountTransferTest(unittest.TestCase):
         self.ratings.approve_reversal(request, 906, self.ratings.reversal_preview(request)['digest'])
         return request
 
-    def prepare_destination_correction(self, *, replay=True):
+    def prepare_destination_correction(self, *, replay=True, country=''):
         self.seed_legacy_player()
-        self.register_replacement()
+        self.register_replacement(country=country)
         original = self.submit_and_apply_fixture_table('Replacement')
         request = self.reverse_fixture_table(original)
         if replay:
@@ -480,6 +478,109 @@ class AccountTransferTest(unittest.TestCase):
                          [(901, '')])
         archive = json.loads(self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))[0][0])
         self.assertEqual(archive['country']['country_code'], 'GB')
+
+    def test_reviewed_flag_exception_keeps_original_clear_and_archives_destination_evidence(self):
+        self.prepare_destination_correction(country='GB')
+        notice = self.create_inactive_notice(10, keep_waiter=1)
+        set_country(self.store, LEGACY, '-', 901, 'Keep the original flag private')
+        set_country(self.store, NEW, 'CA', 902, 'Staff corrected the replacement flag')
+        with self.store.connect() as db:
+            old_destination_country = dict(db.execute('SELECT * FROM player_countries WHERE user_id=?', (NEW,)).fetchone())
+            old_destination_audit = [dict(row) for row in db.execute(
+                'SELECT * FROM player_country_audit WHERE user_id=? ORDER BY id', (NEW,))]
+        self.assertEqual(len(old_destination_audit), 2)
+        with self.assertRaisesRegex(LabError, '(?i)flag history'):
+            self.preview(old=LEGACY, replace=True)
+
+        preview = self.preview(old=LEGACY, replace=True, review_flags=True)
+        self.assertTrue(preview['replacement']['reviewed_flag_history'])
+        self.assertEqual(preview['result_country'], '')
+        self.assertEqual(preview['replacement']['retained_country_from'], 'source')
+        audit = self.transfer(preview['digest'], old=LEGACY, replace=True, review_flags=True)
+
+        with self.store.connect() as db:
+            self.assertEqual(player_countries(db)[NEW], '')
+        self.assertEqual(self.rows('SELECT actor_id,after_code FROM player_country_audit WHERE user_id=?', (NEW,)), [(901, '')])
+        self.assertEqual(self.rows('SELECT mmr FROM season_ratings WHERE user_id=?', (NEW,)), [(5372,)])
+        self.assertEqual(self.rows('SELECT queue_id,user_id,delivered FROM mogi_inactive_removals'), [(notice['id'], NEW, 0)])
+        [archive] = self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))
+        archive = json.loads(archive[0])
+        self.assertEqual(archive['country'], old_destination_country)
+        self.assertEqual(archive['country_audit'], old_destination_audit)
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_reviewed_destination_flag_carries_when_source_has_no_preference(self):
+        self.seed_legacy_player()
+        self.register_replacement(country='GB')
+        set_country(self.store, NEW, 'CA', 903, 'Staff confirmed the player flag')
+        with self.assertRaisesRegex(LabError, 'replace_unused_profile'):
+            self.preview(old=LEGACY, review_flags=True)
+        preview = self.preview(old=LEGACY, replace=True, review_flags=True)
+        self.assertEqual(preview['result_country'], 'CA')
+        self.assertTrue(preview['carry_replacement_country'])
+        self.assertEqual(preview['replacement']['retained_country_from'], 'replacement')
+        with self.assertRaisesRegex(LabError, '(?i)flag history'):
+            self.transfer(preview['digest'], old=LEGACY, replace=True)
+
+        self.transfer(preview['digest'], old=LEGACY, replace=True, review_flags=True)
+        with self.store.connect() as db:
+            self.assertEqual(player_countries(db)[NEW], 'CA')
+        self.assertEqual(self.rows('SELECT actor_id,after_code FROM player_country_audit WHERE user_id=? ORDER BY id', (NEW,)),
+                         [(902, 'GB'), (903, 'CA')])
+
+    def test_source_and_destination_flag_edits_make_reviewed_preview_stale(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        set_country(self.store, NEW, 'CA', 902, 'Staff recorded flag preference')
+        first = self.preview(old=LEGACY, replace=True, review_flags=True)
+        set_country(self.store, LEGACY, 'JP', 901, 'Original player chose their display flag')
+        with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
+            self.transfer(first['digest'], old=LEGACY, replace=True, review_flags=True)
+
+        refreshed = self.preview(old=LEGACY, replace=True, review_flags=True)
+        self.assertEqual(refreshed['result_country'], 'JP')
+        set_country(self.store, NEW, 'NZ', 902, 'Corrected the replacement account flag again')
+        with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
+            self.transfer(refreshed['digest'], old=LEGACY, replace=True, review_flags=True)
+        self.assertEqual(self.preview(old=LEGACY, replace=True, review_flags=True)['result_country'], 'JP')
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM account_transfers'), [(0,)])
+
+    def test_reviewed_flag_exception_respects_pending_requests_rating_and_mkc_identity(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        set_country(self.store, NEW, 'CA', 902, 'Staff previously set a flag')
+        self.flags.request(NEW, 'NZ')
+        with self.assertRaisesRegex(LabError, '(?i)pending.*flag'):
+            self.preview(old=LEGACY, replace=True, review_flags=True)
+
+        rated = NEW + 1
+        self.register_replacement(uid=rated, mkc=9913, name='Rated account')
+        set_country(self.store, rated, 'GB', 902, 'Staff previously set a flag')
+        self.submit_and_apply_fixture_table('Rated account')
+        with self.assertRaisesRegex(LabError, '(?i)rating|history'):
+            self.preview(old=LEGACY, new=rated, replace=True, review_flags=True)
+
+        conflicting = NEW + 2
+        self.register_replacement(uid=conflicting, mkc=9914, name='Conflicting account')
+        set_country(self.store, conflicting, 'NZ', 902, 'Staff previously set a flag')
+        with self.assertRaisesRegex(LabError, '(?i)MKCentral'):
+            self.preview(old=OLD, new=conflicting, replace=True, review_flags=True)
+
+    def test_reviewed_destination_audit_without_current_flag_is_archived_without_setting_flag(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        set_country(self.store, NEW, 'CA', 902, 'Historical flag evidence')
+        with self.store.connect() as db:
+            db.execute('DELETE FROM player_countries WHERE user_id=?', (NEW,))
+        preview = self.preview(old=LEGACY, replace=True, review_flags=True)
+        self.assertEqual(preview['replacement']['retained_country_from'], 'none')
+        self.assertEqual(preview['result_country'], '')
+        audit = self.transfer(preview['digest'], old=LEGACY, replace=True, review_flags=True)
+        self.assertEqual(self.rows('SELECT country_code FROM player_countries WHERE user_id=?', (NEW,)), [])
+        [archive] = self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))
+        archive = json.loads(archive[0])
+        self.assertIsNone(archive['country'])
+        self.assertEqual([row['after_code'] for row in archive['country_audit']], ['CA'])
 
     def test_distinct_verified_mkc_links_require_staff_review(self):
         self.register_replacement()
