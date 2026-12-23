@@ -735,6 +735,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         new_account:discord.Option(discord.Member,'Replacement account already in this server'),
         reason:discord.Option(str,'Reason for the transfer',min_length=1,max_length=200),
         replace_unused_profile:discord.Option(bool,'Allow replacing a registration with no remaining rated play')=False,
+        review_flag_history:discord.Option(bool,'Review saved flag changes on the replacement account')=False,
     ):
         def transfer_staff(context):
             return context.channel_id==DEBUG_CHANNEL_ID and staff(context)
@@ -789,7 +790,7 @@ async def serve_lab(token: str, runtime=None) -> int:
 
         async def refresh():
             result=await asyncio.to_thread(account_transfers.preview,old_id,new_id,actor_id,reason,
-                                           replace_unused_profile=replace_unused_profile)
+                                           replace_unused_profile=replace_unused_profile,review_flag_history=review_flag_history)
             await check_members(result)
             name=discord.utils.escape_markdown(discord.utils.escape_mentions(result['name']))
             replacement=result['replacement']
@@ -799,10 +800,20 @@ async def serve_lab(token: str, runtime=None) -> int:
                 replaced_mkc=f"`{replacement['mkc_id']}`" if replacement['mkc_id'] else 'none'
                 result_mkc=f"`{result['result_mkc_id']}`" if result['result_mkc_id'] else 'none'
                 reversed_history=replacement.get('reversed_history')
+                reviewed_flags=replacement.get('reviewed_flag_history')
                 label='Registration to replace' if reversed_history else 'Unused registration to replace'
                 replacement_note=(f'{label}: **{replacement_name}** (MKCentral ID: {replaced_mkc}).\n'
                                   f'Final Lounge name: **{name}**. Final MKCentral ID: {result_mkc}.\n')
-                if result['carry_replacement_country']:
+                if reviewed_flags:
+                    flag=f"`{result['result_country']}`" if result['result_country'] else 'no flag'
+                    flag_choice={
+                        'source':'The original profile’s saved flag choice stays.',
+                        'replacement':'The replacement account’s saved flag choice carries over.',
+                        'none':'There is no saved flag choice to carry over.',
+                    }[replacement['retained_country_from']]
+                    replacement_note+=(f'Final flag: {flag}. {flag_choice}\n'
+                                       'The replacement account’s flag history will stay in the transfer audit.\n')
+                elif result['carry_replacement_country']:
                     replacement_note+=f"The replacement’s automatic MKCentral flag (`{replacement['country']['country_code']}`) will carry over.\n"
                 if reversed_history:
                     table_ids=reversed_history['table_ids']
@@ -810,6 +821,10 @@ async def serve_lab(token: str, runtime=None) -> int:
                     if len(table_ids)>8:shown+=f', and {len(table_ids)-8} more'
                     closed_rooms=len(reversed_history['queue_ids'])
                     replacement_note+=f'Reversed tables ({len(table_ids)}): {shown}. Closed mogis: {closed_rooms}.\n'
+                    if cancelled:=reversed_history.get('cancelled_table_ids'):
+                        shown=', '.join(f'`#{table_id}`' for table_id in cancelled[:8])
+                        if len(cancelled)>8:shown+=f', and {len(cancelled)-8} more'
+                        replacement_note+=f'Cancelled, unrated tables kept ({len(cancelled)}): {shown}.\n'
                     if removals:=reversed_history.get('inactive_removal_ids'):
                         replacement_note+=f'Inactivity removal records kept: {len(removals)}.\n'
                     replacement_note+='These records will stay in the audit history. The original profile’s MMR stays in place.\n'
@@ -831,7 +846,7 @@ async def serve_lab(token: str, runtime=None) -> int:
                     raise LabError('Only the authorized staff member who opened this preview can confirm.')
                 await check_members(reviewed)
                 transfer_id=await asyncio.to_thread(account_transfers.apply,old_id,new_id,actor_id,reason,reviewed['digest'],
-                                                   replace_unused_profile=replace_unused_profile)
+                                                   replace_unused_profile=replace_unused_profile,review_flag_history=review_flag_history)
 
             prefix=f'Account transfer #{transfer_id} saved. '
             retry=f' Staff can use /{command_name("v2fixroles")} to retry; do not transfer again.'

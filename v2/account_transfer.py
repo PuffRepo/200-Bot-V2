@@ -65,8 +65,8 @@ class AccountTransfers:
                 db.execute('ALTER TABLE account_transfers ADD COLUMN replaced_registration_json TEXT')
 
     @staticmethod
-    def _replacement_registration(db, player):
-        """Allow a registration and its original verification metadata only."""
+    def _replacement_registration(db, player, review_flag_history):
+        """Check verification and archive the replacement's flag provenance."""
         user_id, mkc_id = player['user_id'], player['mkc_id']
         requests = [dict(row) for row in db.execute(
             'SELECT * FROM requests WHERE user_id=? ORDER BY id', (user_id,))]
@@ -81,6 +81,7 @@ class AccountTransfers:
         country = db.execute('SELECT * FROM player_countries WHERE user_id=?', (user_id,)).fetchone()
         country_audit = [dict(row) for row in db.execute(
             'SELECT * FROM player_country_audit WHERE user_id=? ORDER BY id', (user_id,))]
+        reviewed_flag_history = False
         if country is not None or country_audit:
             reason = f'MKCentral verification: https://mkcentral.com/registry/players/profile?id={mkc_id}'
             code = country['country_code'] if country is not None else ''
@@ -89,10 +90,34 @@ class AccountTransfers:
                     or len(country_audit) != 1 or country_audit[0]['before_code'] != ''
                     or country_audit[0]['after_code'] != code or country_audit[0]['actor_id'] != reviewer
                     or country_audit[0]['reason'] != reason):
-                raise LabError('The new account has flag history beyond its initial verification; staff must review it before transferring.')
+                if review_flag_history is not True:
+                    raise LabError('The new account has flag history beyond its initial verification; staff must review it before transferring. '
+                                   'Use “review_flag_history” to review it in the transfer preview.')
+                reviewed_flag_history = True
 
         return dict(player, verification_requests=requests,
-                    country=dict(country) if country is not None else None, country_audit=country_audit)
+                    country=dict(country) if country is not None else None, country_audit=country_audit,
+                    reviewed_flag_history=reviewed_flag_history)
+
+    @staticmethod
+    def _reviewed_country(db, old, replacement):
+        source = db.execute('SELECT * FROM player_countries WHERE user_id=?', (old,)).fetchone()
+        source_audit = [dict(row) for row in db.execute(
+            'SELECT * FROM player_country_audit WHERE user_id=? ORDER BY id', (old,))]
+        source_code = country_code(source['country_code']) if source is not None else player_countries(db).get(old,'')
+        source_country_fingerprint = hashlib.sha256(json.dumps([
+            dict(source) if source is not None else None, source_audit, source_code
+        ], sort_keys=True).encode()).hexdigest()
+        if source is not None or source_audit or source_code:
+            return 'source', source_code, source_country_fingerprint
+
+        country = replacement['country']
+        code = country['country_code'] if country is not None else None
+        if code is not None and code == country_code(code):
+            # A saved blank is an explicit clear. An invalid code or an audit
+            # without an authoritative current row cannot supply a flag.
+            return 'replacement', code, source_country_fingerprint
+        return 'none', '', source_country_fingerprint
 
     @staticmethod
     def _reversed_rating_history(db, tables, old, new, season):
@@ -154,7 +179,23 @@ class AccountTransfers:
         return (dict(table_ids=[event['table_id'] for event in events], queue_ids=[], season_ratings=ratings),
                 dict(events=events, correction_chain=[chains[table_id] for table_id in sorted(chains)]))
 
-    def _plan(self, db, old, new, actor, reason, replace_unused_profile):
+    @staticmethod
+    def _cancelled_routine_table(db, row, season):
+        if row['season']!=season or row['status']!='rejected' or row['replaces_table_id'] is not None:
+            return None
+        cancellation=db.execute('''SELECT c.* FROM table_cancellations c WHERE c.table_id=?
+                                   AND NOT EXISTS (SELECT 1 FROM tables t WHERE t.replaces_table_id=c.table_id)
+                                   AND NOT EXISTS (SELECT 1 FROM rating_applications a WHERE a.table_id=c.table_id)
+                                   AND NOT EXISTS (SELECT 1 FROM rating_events e WHERE e.table_id=c.table_id)''',
+                                (row['id'],)).fetchone()
+        if cancellation is None:
+            return None
+        # Preserve the original submission and cancellation; only fingerprint
+        # the full saved evidence so a changed row must be reviewed again.
+        table=db.execute('SELECT * FROM tables WHERE id=?',(row['id'],)).fetchone()
+        return dict(table=dict(table),cancellation=dict(cancellation))
+
+    def _plan(self, db, old, new, actor, reason, replace_unused_profile, review_flag_history):
         if any(type(uid) is not int or not 0<uid<2**63 for uid in (old,new,actor)):
             raise LabError('Use valid positive Discord user IDs.')
         if old==new:
@@ -162,6 +203,8 @@ class AccountTransfers:
         reason=reason.strip()
         if not 1<=len(reason)<=200:
             raise LabError('Enter a staff transfer reason of 1–200 characters.')
+        if review_flag_history is True and replace_unused_profile is not True:
+            raise LabError('Reviewing flag history also requires “replace_unused_profile”.')
         if same_player(db,actor,old) or same_player(db,actor,new):
             raise LabError('Another staff member must handle your own account transfer.')
 
@@ -201,6 +244,8 @@ class AccountTransfers:
         replacement=None
         result_mkc_id=player['mkc_id']
         carry_replacement_country=False
+        result_country=None
+        source_country_fingerprint=None
         if destination is not None:
             if (reversed_history is None and 'mogi_inactive_removals' in tables and db.execute(
                     'SELECT 1 FROM mogi_inactive_removals WHERE user_id=?', (new,)).fetchone()):
@@ -208,11 +253,16 @@ class AccountTransfers:
             if (result_mkc_id is not None and destination['mkc_id'] is not None
                     and result_mkc_id != destination['mkc_id']):
                 raise LabError('These accounts have different MKCentral profile IDs. Staff must resolve that identity conflict first.')
-            replacement=self._replacement_registration(db,destination)
+            replacement=self._replacement_registration(db,destination,review_flag_history)
             replacement['reversed_history']=reversed_history
             if result_mkc_id is None:
                 result_mkc_id=destination['mkc_id']
-            if replacement['country'] is not None:
+            if replacement['reviewed_flag_history']:
+                retained_from,result_country,source_country_fingerprint=self._reviewed_country(db,old,replacement)
+                replacement['retained_country_from']=retained_from
+                replacement['retained_country_code']=result_country
+                carry_replacement_country=retained_from=='replacement'
+            elif replacement['country'] is not None:
                 # An imported flag, explicit clear, or other source flag history
                 # must take precedence over the replacement's automatic flag.
                 carry_replacement_country=(
@@ -244,16 +294,22 @@ class AccountTransfers:
         participant_updates=[]
         reversed_ids=set(reversed_history['table_ids']) if reversed_history is not None else set()
         reversed_participants={}
-        for row in db.execute('SELECT id,season,status,reporter_id,participant_ids FROM tables'):
+        cancelled_tables={}
+        for row in db.execute('SELECT id,season,status,reporter_id,participant_ids,replaces_table_id FROM tables'):
             ids=_json(row['participant_ids'],list) if row['participant_ids'] is not None else []
             if new in ids:
                 if row['id'] not in reversed_ids:
                     if reversed_history is None:
                         raise LabError('The new account already appears in a saved table.')
-                    raise LabError('The new account already appears in a saved table outside the reviewed reversals.')
+                    cancellation=self._cancelled_routine_table(db,row,season)
+                    if cancellation is None:
+                        raise LabError('The new account already appears in a saved table outside the reviewed reversals. '
+                                       f'Staff must review table #{row["id"]} before transferring.')
+                    cancelled_tables[row['id']]=cancellation
+                else:
+                    reversed_participants[row['id']]=ids
                 if old in ids or ids.count(new)!=1:
                     raise LabError('The saved table would repeat a player after transfer. Staff must review it first.')
-                reversed_participants[row['id']]=ids
             if (row['season']==season and row['status'] in ('pending','validated')
                     and (old in ids or row['reporter_id'] in (old,new))):
                 raise LabError('Finish or cancel the pending table for these accounts first.')
@@ -331,9 +387,11 @@ class AccountTransfers:
             reversed_history['queue_ids']=queue_ids
             reversed_history['inactive_removal_ids']=[row['id'] for row in removals]
             reversed_history['expired_rejoin_delays']=expired_rejoin_delays
+            reversed_history['cancelled_table_ids']=sorted(cancelled_tables)
             history_evidence.update(participants=reversed_participants, room_rows=room_evidence,
                                     saved_rosters=saved_rosters, closed_rooms=closed_rooms,
-                                    inactive_removals=removals, expired_rejoin_delays=expired_rejoin_delays)
+                                    inactive_removals=removals, expired_rejoin_delays=expired_rejoin_delays,
+                                    cancelled_tables=cancelled_tables)
             reversed_history['fingerprint']=hashlib.sha256(json.dumps(history_evidence,sort_keys=True).encode()).hexdigest()
 
         restriction=db.execute(
@@ -344,29 +402,31 @@ class AccountTransfers:
                       name=player['name'],mkc_id=player['mkc_id'],
                       replacement=replacement,result_mkc_id=result_mkc_id,
                       carry_replacement_country=carry_replacement_country,
+                      review_flag_history=review_flag_history is True,result_country=result_country,
+                      source_country_fingerprint=source_country_fingerprint,
                       managed_loungeless=restriction is not None,
                       requires_loungeless=bool(restriction and restriction['active']))
         snapshot['digest']=hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
         return snapshot,tables,participant_updates,team_updates
 
-    def preview(self, old_user_id, new_user_id, actor_id, reason, *, replace_unused_profile=False):
+    def preview(self, old_user_id, new_user_id, actor_id, reason, *, replace_unused_profile=False, review_flag_history=False):
         with self.store.connect() as db:
             db.execute('BEGIN')
-            preview,_,_,_=self._plan(db,old_user_id,new_user_id,actor_id,reason,replace_unused_profile)
+            preview,_,_,_=self._plan(db,old_user_id,new_user_id,actor_id,reason,replace_unused_profile,review_flag_history)
             return preview
 
-    def apply(self, old_user_id, new_user_id, actor_id, reason, digest, *, replace_unused_profile=False):
+    def apply(self, old_user_id, new_user_id, actor_id, reason, digest, *, replace_unused_profile=False, review_flag_history=False):
         old,new=old_user_id,new_user_id
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            preview,tables,participant_updates,team_updates=self._plan(db,old,new,actor_id,reason,replace_unused_profile)
+            preview,tables,participant_updates,team_updates=self._plan(db,old,new,actor_id,reason,replace_unused_profile,review_flag_history)
             if preview['digest']!=digest:
                 raise LabError('The registration or restrictions changed; open a fresh transfer preview.')
 
             db.execute('PRAGMA defer_foreign_keys=ON')
             replacement=preview['replacement']
             if replacement is not None:
-                if replacement['country'] is not None and not preview['carry_replacement_country']:
+                if (replacement['country'] is not None or replacement['country_audit']) and not preview['carry_replacement_country']:
                     db.execute('DELETE FROM player_country_audit WHERE user_id=?',(new,))
                     db.execute('DELETE FROM player_countries WHERE user_id=?',(new,))
                 reversed_history=replacement['reversed_history']

@@ -576,6 +576,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_account_transfer_is_private_staff_only_and_rechecks_live_members(self):
         import discord
+        from v2.countries import set_country
 
         async def exercise(bot,runtime):
             command=next(c for c in bot.pending_application_commands if c.name=='change_discord_account')
@@ -585,6 +586,8 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(options['reason'].required)
             self.assertEqual(options['replace_unused_profile'].input_type,discord.SlashCommandOptionType.boolean)
             self.assertFalse(options['replace_unused_profile'].required)
+            self.assertEqual(options['review_flag_history'].input_type,discord.SlashCommandOptionType.boolean)
+            self.assertFalse(options['review_flag_history'].required)
             callback=command.callback
             closure=dict(zip(callback.__code__.co_freevars,(c.cell_contents for c in callback.__closure__)))
             store,members,transfers=(closure[key] for key in ('store','members','account_transfers'))
@@ -696,7 +699,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 plan_transfer=transfers.preview
                 def preview_with_reversed_history(*args,**kwargs):
                     plan=plan_transfer(*args,**kwargs)
-                    plan['replacement']['reversed_history']={'table_ids':list(range(41,51)),'queue_ids':[17,18]}
+                    plan['replacement']['reversed_history']={'table_ids':list(range(41,51)),'queue_ids':[17,18],'cancelled_table_ids':[40]}
                     return plan
                 with patch.object(transfers,'preview',side_effect=preview_with_reversed_history):
                     await callback(ctx,'101',new_member,explanation,replace_unused_profile=True)
@@ -706,6 +709,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Registration to replace: **New Racer**',reversed_message.args[0])
                 self.assertIn('Reversed tables (10): `#41`',reversed_message.args[0])
                 self.assertIn('`#48`, and 2 more. Closed mogis: 2',reversed_message.args[0])
+                self.assertIn('Cancelled, unrated tables kept (1): `#40`',reversed_message.args[0])
                 self.assertNotIn('`#49`',reversed_message.args[0])
                 self.assertIn('The original profile’s MMR stays in place.',reversed_message.args[0])
                 apply.assert_not_called()
@@ -716,12 +720,38 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Unused registration to replace: **New Racer**',replacement_message.args[0])
                 self.assertIn('Final Lounge name: **Lounge Racer**. Final MKCentral ID: `303`',replacement_message.args[0])
                 self.assertIn('automatic MKCentral flag (`JP`) will carry over',replacement_message.args[0])
-                view=ctx.followup.send.call_args.kwargs['view']
+                self.addCleanup(replacement_message.kwargs['view'].stop)
+
+                private_reason='Staff flag evidence in a private ticket'
+                set_country(store,202,'CA',997,private_reason)
+                await callback(ctx,'101',new_member,explanation,review_flag_history=True)
+                self.assertIn('replace_unused_profile',ctx.followup.send.call_args.args[0])
+                await callback(ctx,'101',new_member,explanation,replace_unused_profile=True)
+                blocked_message=ctx.followup.send.call_args
+                self.assertIn('flag history',blocked_message.args[0])
+                self.assertNotIn('view',blocked_message.kwargs)
+                apply.assert_not_called()
+
+                await callback(ctx,'101',new_member,explanation,replace_unused_profile=True,review_flag_history=True)
+                reviewed_message=ctx.followup.send.call_args
+                self.addCleanup(reviewed_message.kwargs['view'].stop)
+                self.assertTrue(reviewed_message.kwargs['ephemeral'])
+                self.assertIn('Final flag: `CA`. The replacement account’s saved flag choice carries over.',reviewed_message.args[0])
+                self.assertIn('flag history will stay in the transfer audit',reviewed_message.args[0])
+                self.assertNotIn(private_reason,reviewed_message.args[0])
+                self.assertNotIn('automatic MKCentral flag',reviewed_message.args[0])
+
+                set_country(store,101,'-',997,'Retain the original profile’s deliberate flag clear')
+                await callback(ctx,'101',new_member,explanation,replace_unused_profile=True,review_flag_history=True)
+                cleared_message=ctx.followup.send.call_args
+                self.assertIn('Final flag: no flag. The original profile’s saved flag choice stays.',cleared_message.args[0])
+                view=cleared_message.kwargs['view']
                 self.addCleanup(view.stop)
                 await view.children[0].callback(interaction)
                 apply.assert_called_once()
                 self.assertEqual(apply.call_args.args[:4],(101,202,999,explanation))
                 self.assertIs(apply.call_args.kwargs['replace_unused_profile'],True)
+                self.assertIs(apply.call_args.kwargs['review_flag_history'],True)
                 drain.assert_awaited_once()
                 result=interaction.edit_original_response.call_args.kwargs['content']
                 self.assertIn('Account transfer #',result)
@@ -731,7 +761,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 with store.connect() as db:
                     players=db.execute('SELECT user_id,name,mkc_id FROM players').fetchall()
                     self.assertEqual([tuple(player) for player in players],[(202,'Lounge Racer',303)])
-                    self.assertEqual(tuple(db.execute('SELECT user_id,country_code FROM player_countries').fetchone()),(202,'JP'))
+                    self.assertEqual(tuple(db.execute('SELECT user_id,country_code FROM player_countries').fetchone()),(202,''))
 
         await self.construct('production',exercise)
 
