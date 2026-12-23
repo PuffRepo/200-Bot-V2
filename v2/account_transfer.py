@@ -30,6 +30,7 @@ PLAYER_COLUMNS = (
     ('mogi_inactivity_reminders', 'user_id'),
     ('mogi_rejoin_delays', 'user_id'),
 )
+ROOM_HISTORY_TABLES = ('mogi_players', 'mogi_votes', 'mogi_inactivity_reminders')
 
 
 def _json(raw, expected_type):
@@ -92,6 +93,66 @@ class AccountTransfers:
         return dict(player, verification_requests=requests,
                     country=dict(country) if country is not None else None, country_audit=country_audit)
 
+    @staticmethod
+    def _reversed_rating_history(db, tables, old, new, season):
+        if 'rating_events' not in tables:
+            return None, None
+        events = [dict(row) for row in db.execute(
+            'SELECT * FROM rating_events WHERE user_id=? ORDER BY table_id', (new,))]
+        if not events:
+            return None, None
+
+        ratings = [dict(row) for row in db.execute(
+            'SELECT * FROM season_ratings WHERE user_id=? ORDER BY season', (new,))]
+        if len(ratings) != 1 or ratings[0]['season'] != season or ratings[0]['mmr'] is not None:
+            raise LabError('The new account has a rating or unexplained season history. It cannot replace an unused registration.')
+
+        nodes = {}
+        children = {}
+        for row in db.execute('''SELECT t.id,t.status,t.replaces_table_id,a.season AS application_season,
+                                       s.sequence,v.request_id,r.status AS reversal_status,r.table_id AS reversed_table_id
+                                FROM tables t LEFT JOIN rating_applications a ON a.table_id=t.id
+                                LEFT JOIN application_sequence s ON s.table_id=t.id
+                                LEFT JOIN table_reversals v ON v.table_id=t.id
+                                LEFT JOIN table_reversal_requests r ON r.id=v.request_id
+                                WHERE t.season=? AND t.status IN ('applied','reversed')''', (season,)):
+            nodes[row['id']] = dict(row)
+            children.setdefault(row['replaces_table_id'], []).append(row['id'])
+
+        chains = {}
+        for event in events:
+            table_id = event['table_id']
+            node = nodes.get(table_id)
+            if not node or node['status'] != 'reversed':
+                raise LabError('The new account has table history outside completed reversals in the current season.')
+            if db.execute('SELECT 1 FROM rating_events WHERE table_id=? AND user_id=?', (table_id,old)).fetchone():
+                raise LabError('Both accounts appear on the same saved table. Staff must review it before transferring.')
+            while True:
+                if (node['sequence'] is None or node['application_season'] != season
+                        or (node['status'] == 'reversed' and (node['reversal_status'] != 'approved'
+                            or node['reversed_table_id'] != node['id']))):
+                    raise LabError('The new account has an incomplete table correction record. Staff must review it before transferring.')
+                if node['id'] in chains:
+                    break  # This suffix has already been checked through to an applied table.
+                chains[node['id']] = node
+                if node['status'] == 'applied':
+                    break
+                successors = children.get(node['id'], [])
+                if len(successors) != 1:
+                    raise LabError('Finish the pending table correction or replay before transferring.')
+                successor = nodes[successors[0]]
+                # Each real replacement was applied after its predecessor. This
+                # also rules out a cycle in a malformed correction chain.
+                if successor['sequence'] is None or successor['sequence'] <= node['sequence']:
+                    raise LabError('The new account has an invalid table correction chain. Staff must review it before transferring.')
+                node = successor
+
+        earliest = min(events, key=lambda event: nodes[event['table_id']]['sequence'])
+        if earliest['before_mmr'] is not None:
+            raise LabError('The new account had a rating before its reversed results. Staff must review it before transferring.')
+        return (dict(table_ids=[event['table_id'] for event in events], queue_ids=[], season_ratings=ratings),
+                dict(events=events, correction_chain=[chains[table_id] for table_id in sorted(chains)]))
+
     def _plan(self, db, old, new, actor, reason, replace_unused_profile):
         if any(type(uid) is not int or not 0<uid<2**63 for uid in (old,new,actor)):
             raise LabError('Use valid positive Discord user IDs.')
@@ -122,6 +183,8 @@ class AccountTransfers:
                 f"SELECT 1 FROM {table} WHERE user_id IN (?,?) AND status='pending'",(old,new)
             ).fetchone():
                 raise LabError('Resolve pending verification, name, or flag requests for these accounts first.')
+        season=db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
+        reversed_history, history_evidence = self._reversed_rating_history(db,tables,old,new,season) if destination is not None else (None,None)
         for table,column in PLAYER_COLUMNS:
             # Completed/rejected verification attempts are allowed on a fresh
             # replacement account; they cannot grant access or collide.
@@ -129,6 +192,8 @@ class AccountTransfers:
                 continue
             if destination is not None and table in ('player_countries','player_country_audit'):
                 continue  # Examined below with the original verification evidence.
+            if reversed_history is not None and table in ('season_ratings','rating_events',*ROOM_HISTORY_TABLES):
+                continue  # Only the reviewed reversed results and closed rooms may remain.
             if db.execute(f'SELECT 1 FROM {table} WHERE {column}=?',(new,)).fetchone():
                 raise LabError('The new account already has Lounge history; staff must review it before transferring.')
 
@@ -143,6 +208,7 @@ class AccountTransfers:
                     and result_mkc_id != destination['mkc_id']):
                 raise LabError('These accounts have different MKCentral profile IDs. Staff must resolve that identity conflict first.')
             replacement=self._replacement_registration(db,destination)
+            replacement['reversed_history']=reversed_history
             if result_mkc_id is None:
                 result_mkc_id=destination['mkc_id']
             if replacement['country'] is not None:
@@ -153,7 +219,6 @@ class AccountTransfers:
                     and not db.execute('SELECT 1 FROM player_country_audit WHERE user_id=?',(old,)).fetchone()
                     and not player_countries(db).get(old))
 
-        season=db.execute("SELECT value FROM lab_settings WHERE key='current_season'").fetchone()[0]
         if 'mogi_players' in tables:
             if db.execute("""SELECT 1 FROM mogi_players p JOIN mogi_queues q ON q.id=p.queue_id
                              LEFT JOIN mogi_room_handoffs h ON h.queue_id=q.id
@@ -176,10 +241,18 @@ class AccountTransfers:
             raise LabError('Resolve the open result dispute before transferring.')
 
         participant_updates=[]
+        reversed_ids=set(reversed_history['table_ids']) if reversed_history is not None else set()
+        reversed_participants={}
         for row in db.execute('SELECT id,season,status,reporter_id,participant_ids FROM tables'):
             ids=_json(row['participant_ids'],list) if row['participant_ids'] is not None else []
             if new in ids:
-                raise LabError('The new account already appears in a saved table.')
+                if row['id'] not in reversed_ids:
+                    if reversed_history is None:
+                        raise LabError('The new account already appears in a saved table.')
+                    raise LabError('The new account already appears in a saved table outside the reviewed reversals.')
+                if old in ids or ids.count(new)!=1:
+                    raise LabError('The saved table would repeat a player after transfer. Staff must review it first.')
+                reversed_participants[row['id']]=ids
             if (row['season']==season and row['status'] in ('pending','validated')
                     and (old in ids or row['reporter_id'] in (old,new))):
                 raise LabError('Finish or cancel the pending table for these accounts first.')
@@ -187,10 +260,24 @@ class AccountTransfers:
                 raise LabError('The new account already has table reporting history; staff must review it before transferring.')
             if old in ids:
                 participant_updates.append((json.dumps([new if uid==old else uid for uid in ids]),row['id']))
+        if reversed_ids!=reversed_participants.keys():
+            raise LabError('A reversed table has inconsistent participation records. Staff must review it before transferring.')
 
         team_updates=[]
+        rooms={old:set(),new:set()}
+        room_evidence={}
+        if reversed_history is not None:
+            for table in ROOM_HISTORY_TABLES:
+                if table in tables:
+                    room_evidence[table]=[dict(row) for row in db.execute(
+                        f'SELECT * FROM {table} WHERE user_id IN (?,?) ORDER BY queue_id,user_id', (old,new))]
+                    for row in room_evidence[table]:
+                        rooms[row['user_id']].add(row['queue_id'])
+        saved_rosters=[]
         if 'mogi_queues' in tables:
-            for row in db.execute('SELECT id,teams,team_ratings FROM mogi_queues WHERE teams IS NOT NULL'):
+            roster_filter = ('teams IS NOT NULL OR team_ratings IS NOT NULL'
+                             if reversed_history is not None else 'teams IS NOT NULL')
+            for row in db.execute(f'SELECT id,teams,team_ratings FROM mogi_queues WHERE {roster_filter} ORDER BY id'):
                 teams=_json(row['teams'],list)
                 if not all(isinstance(team,list) for team in teams):
                     raise LabError('A saved Mogi roster needs repair before moving this account.')
@@ -198,13 +285,37 @@ class AccountTransfers:
                 ratings_by_id=ratings.get('mmr') if ratings is not None else {}
                 if not isinstance(ratings_by_id,dict):
                     raise LabError('A saved Mogi rating snapshot needs repair before moving this account.')
-                if any(new in team for team in teams) or str(new) in ratings_by_id:
-                    raise LabError('The new account already appears in a saved Mogi room.')
-                if any(old in team for team in teams) or str(old) in ratings_by_id:
+                has_new=any(new in team for team in teams) or str(new) in ratings_by_id
+                has_old=any(old in team for team in teams) or str(old) in ratings_by_id
+                if has_new:
+                    if reversed_history is None:
+                        raise LabError('The new account already appears in a saved Mogi room.')
+                    rooms[new].add(row['id'])
+                    saved_rosters.append(dict(row))
+                if has_old:
+                    rooms[old].add(row['id'])
+                    if has_new:
+                        raise LabError('Both accounts appear in the same saved Mogi room. Staff must review it before transferring.')
                     updated=[[new if uid==old else uid for uid in team] for team in teams]
                     if str(old) in ratings_by_id:
                         ratings_by_id[str(new)]=ratings_by_id.pop(str(old))
                     team_updates.append((json.dumps(updated),json.dumps(ratings) if ratings is not None else None,row['id']))
+
+        if reversed_history is not None:
+            if rooms[old]&rooms[new]:
+                raise LabError('Both accounts appear in the same saved Mogi room. Staff must review it before transferring.')
+            closed_rooms=[]
+            for queue_id in sorted(rooms[new]):
+                room=db.execute('''SELECT q.id,q.season,q.state,h.queue_id AS handoff,h.finished_at
+                                   FROM mogi_queues q LEFT JOIN mogi_room_handoffs h ON q.id=h.queue_id
+                                   WHERE q.id=?''', (queue_id,)).fetchone()
+                if room is None or room['state']!='closed' or (room['handoff'] is not None and room['finished_at'] is None):
+                    raise LabError('Wait for the active Mogi queue or room to finish before transferring.')
+                closed_rooms.append(dict(room))
+            reversed_history['queue_ids']=sorted(rooms[new])
+            history_evidence.update(participants=reversed_participants, room_rows=room_evidence,
+                                    saved_rosters=saved_rosters, closed_rooms=closed_rooms)
+            reversed_history['fingerprint']=hashlib.sha256(json.dumps(history_evidence,sort_keys=True).encode()).hexdigest()
 
         restriction=db.execute(
             """SELECT season=? AND until_at>datetime('now') AS active
@@ -239,6 +350,10 @@ class AccountTransfers:
                 if replacement['country'] is not None and not preview['carry_replacement_country']:
                     db.execute('DELETE FROM player_country_audit WHERE user_id=?',(new,))
                     db.execute('DELETE FROM player_countries WHERE user_id=?',(new,))
+                if replacement['reversed_history'] is not None:
+                    # Its reversed result ledger and closed rooms already use the
+                    # destination ID. Only the archived, unrated snapshot is removed.
+                    db.execute('DELETE FROM season_ratings WHERE user_id=? AND mmr IS NULL',(new,))
                 # Retain the replacement's completed verification requests.
                 # Its registered name and flag evidence also go in the audit.
                 db.execute('DELETE FROM players WHERE user_id=?',(new,))

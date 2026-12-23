@@ -734,7 +734,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         old_discord_id:discord.Option(str,'Old Discord user ID (Copy User ID)',max_length=24),
         new_account:discord.Option(discord.Member,'Replacement account already in this server'),
         reason:discord.Option(str,'Reason for the transfer',min_length=1,max_length=200),
-        replace_unused_profile:discord.Option(bool,'Allow replacing the new account’s unused Lounge registration')=False,
+        replace_unused_profile:discord.Option(bool,'Allow replacing a registration with no remaining rated play')=False,
     ):
         def transfer_staff(context):
             return context.channel_id==DEBUG_CHANNEL_ID and staff(context)
@@ -798,10 +798,19 @@ async def serve_lab(token: str, runtime=None) -> int:
                 replacement_name=discord.utils.escape_markdown(discord.utils.escape_mentions(replacement['name']))
                 replaced_mkc=f"`{replacement['mkc_id']}`" if replacement['mkc_id'] else 'none'
                 result_mkc=f"`{result['result_mkc_id']}`" if result['result_mkc_id'] else 'none'
-                replacement_note=(f'Unused registration to replace: **{replacement_name}** (MKCentral ID: {replaced_mkc}).\n'
+                reversed_history=replacement.get('reversed_history')
+                label='Registration to replace' if reversed_history else 'Unused registration to replace'
+                replacement_note=(f'{label}: **{replacement_name}** (MKCentral ID: {replaced_mkc}).\n'
                                   f'Final Lounge name: **{name}**. Final MKCentral ID: {result_mkc}.\n')
                 if result['carry_replacement_country']:
                     replacement_note+=f"The replacement’s automatic MKCentral flag (`{replacement['country']['country_code']}`) will carry over.\n"
+                if reversed_history:
+                    table_ids=reversed_history['table_ids']
+                    shown=', '.join(f'`#{table_id}`' for table_id in table_ids[:8]) or 'none'
+                    if len(table_ids)>8:shown+=f', and {len(table_ids)-8} more'
+                    closed_rooms=len(reversed_history['queue_ids'])
+                    replacement_note+=(f'Reversed tables ({len(table_ids)}): {shown}. Closed mogis: {closed_rooms}.\n'
+                                       'These records will stay in the audit history. The original profile’s MMR stays in place.\n')
             result['content']=(f'**Transfer {name} to a replacement Discord account?**\n'
                 f'Old Discord ID: `{old_id}`\nNew account: <@{new_id}> (`{new_id}`)\n'
                 f'{replacement_note}'
