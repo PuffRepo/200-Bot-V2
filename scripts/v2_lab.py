@@ -809,8 +809,10 @@ async def serve_lab(token: str, runtime=None) -> int:
                     shown=', '.join(f'`#{table_id}`' for table_id in table_ids[:8]) or 'none'
                     if len(table_ids)>8:shown+=f', and {len(table_ids)-8} more'
                     closed_rooms=len(reversed_history['queue_ids'])
-                    replacement_note+=(f'Reversed tables ({len(table_ids)}): {shown}. Closed mogis: {closed_rooms}.\n'
-                                       'These records will stay in the audit history. The original profile’s MMR stays in place.\n')
+                    replacement_note+=f'Reversed tables ({len(table_ids)}): {shown}. Closed mogis: {closed_rooms}.\n'
+                    if removals:=reversed_history.get('inactive_removal_ids'):
+                        replacement_note+=f'Inactivity removal records kept: {len(removals)}.\n'
+                    replacement_note+='These records will stay in the audit history. The original profile’s MMR stays in place.\n'
             result['content']=(f'**Transfer {name} to a replacement Discord account?**\n'
                 f'Old Discord ID: `{old_id}`\nNew account: <@{new_id}> (`{new_id}`)\n'
                 f'{replacement_note}'

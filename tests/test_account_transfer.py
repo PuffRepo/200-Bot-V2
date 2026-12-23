@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from v2.account_transfer import AccountTransfers
 from v2.countries import player_countries, set_country
@@ -13,7 +14,7 @@ from v2.lab_store import LabError, LabStore
 from v2.loss_reductions import LossReductions
 from v2.member_sync import MemberSync
 from v2.moderation import Moderation
-from v2.mogi_queue import MogiQueues
+from v2.mogi_queue import DROP_DELAY_SECONDS, REJOIN_DELAY_SECONDS, WARN_AFTER_SECONDS, WARNING_GRACE_SECONDS, MogiQueues
 from v2.registry_import import apply_plan, make_plan
 from v2.statistics import read_player_statistics
 
@@ -118,6 +119,19 @@ class AccountTransferTest(unittest.TestCase):
         self.now += 60
         self.queues.finalize_due([channel])
         return self.queues.teams(channel)['id']
+
+    def create_inactive_notice(self, channel, *, keep_waiter=None):
+        joined = self.queues.join(channel, NEW)
+        self.now += WARN_AFTER_SECONDS
+        [(kind, warning)] = self.queues.finalize_due([channel])
+        self.assertEqual((kind, warning['user_id']), ('reminder', NEW))
+        self.queues.mark_delivered(warning, kind, message_id=501)
+        if keep_waiter is not None:
+            self.queues.join(channel, keep_waiter)
+        self.now += WARNING_GRACE_SECONDS
+        [(kind, notice)] = self.queues.finalize_due([channel])
+        self.assertEqual((kind, notice['id'], notice['user_id']), ('inactive', joined['id'], NEW))
+        return notice
 
     def test_transfers_history_and_closed_room_without_rewriting_actors_or_balances(self):
         table_id = self.submit_table()
@@ -342,6 +356,102 @@ class AccountTransferTest(unittest.TestCase):
         self.assertNotEqual(reviewed_again['digest'], previously['digest'])
         with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
             self.transfer(previously['digest'], old=LEGACY, replace=True)
+
+    def test_closed_inactivity_notices_stay_with_their_discord_recipient(self):
+        self.prepare_destination_correction()
+        sent = self.create_inactive_notice(10, keep_waiter=LEGACY)
+        self.queues.end(10, 904, privileged=True)
+        self.queues.mark_delivered(sent, 'inactive')
+        pending = self.create_inactive_notice(11)
+        notices = self.rows('SELECT id,queue_id,user_id,delivered FROM mogi_inactive_removals ORDER BY id')
+        self.assertEqual(notices, [(sent['removal_id'], sent['id'], NEW, 1),
+                                   (pending['removal_id'], pending['id'], NEW, 0)])
+
+        preview = self.preview(old=LEGACY, replace=True)
+        audit = self.transfer(preview['digest'], old=LEGACY, replace=True)
+        self.assertEqual(self.rows('SELECT id,queue_id,user_id,delivered FROM mogi_inactive_removals ORDER BY id'), notices)
+        self.assertEqual(self.rows('SELECT queue_id,user_id FROM mogi_players'), [(sent['id'], NEW)])
+        [archive] = self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))
+        history = json.loads(archive[0])['reversed_history']
+        self.assertEqual(history['queue_ids'], [])  # The destination had notices and no seats in these queues.
+        self.assertEqual(history['inactive_removal_ids'], [sent['removal_id'], pending['removal_id']])
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_inactivity_notice_without_a_seat_does_not_block_unrelated_active_room(self):
+        self.prepare_destination_correction()
+        notice = self.create_inactive_notice(10, keep_waiter=1)
+        self.assertEqual(self.queues.lineup(10)['state'], 'open')
+        open_history = self.preview(old=LEGACY, replace=True)['replacement']['reversed_history']
+        self.assertEqual(open_history['inactive_removal_ids'], [notice['removal_id']])
+        self.assertEqual(open_history['queue_ids'], [])
+
+        for uid in range(2, OLD + 1):
+            self.queues.join(10, uid)
+        self.now += 60
+        self.queues.finalize_due([10])
+        self.queues.esn(10, 904, notice['id'])
+        preview = self.preview(old=LEGACY, replace=True)
+        self.assertEqual(preview['replacement']['reversed_history']['inactive_removal_ids'], [notice['removal_id']])
+        self.transfer(preview['digest'], old=LEGACY, replace=True)
+        self.assertEqual(self.queues.room(10, notice['id'])['state'], 'playing')
+        self.assertEqual(self.rows('SELECT queue_id,user_id,delivered FROM mogi_inactive_removals'), [(notice['id'], NEW, 0)])
+
+    def test_notice_delivery_does_not_stale_preview_but_another_notice_does(self):
+        self.prepare_destination_correction()
+        first = self.create_inactive_notice(10)
+        approved = self.preview(old=LEGACY, replace=True)
+        self.queues.mark_delivered(first, 'inactive')
+        self.assertEqual(self.preview(old=LEGACY, replace=True)['digest'], approved['digest'])
+
+        self.create_inactive_notice(11)
+        with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
+            self.transfer(approved['digest'], old=LEGACY, replace=True)
+
+    def test_registration_with_notice_history_alone_is_still_not_unused(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        notice = self.create_inactive_notice(10)
+        self.queues.mark_delivered(notice, 'inactive')
+        with self.assertRaisesRegex(LabError, '(?i)queue|history'):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_expired_destination_cooldown_is_archived_without_losing_sources_active_cooldown(self):
+        self.prepare_destination_correction()
+        select_mmr = "SELECT mmr FROM season_ratings WHERE season='S9' AND user_id=?"
+        original_mmr = self.rows(select_mmr, (LEGACY,))
+        self.queues.join(10, NEW)
+        self.now += DROP_DELAY_SECONDS
+        self.queues.drop(10, NEW)
+        expired_at = self.now + REJOIN_DELAY_SECONDS
+        with patch('v2.account_transfer.time') as clock:
+            clock.time.side_effect = lambda: self.now
+            with self.assertRaisesRegex(LabError, '(?i)rejoin cooldown'):
+                self.preview(old=LEGACY, replace=True)
+            self.queues.join(11, LEGACY)
+            self.now = max(expired_at, self.now + DROP_DELAY_SECONDS)
+            self.queues.drop(11, LEGACY)
+            source_cooldown = self.now + REJOIN_DELAY_SECONDS
+            audit = self.transfer(old=LEGACY, replace=True)
+
+        self.assertEqual(self.rows('SELECT season,user_id,rejoin_after FROM mogi_rejoin_delays'), [('S9', NEW, source_cooldown)])
+        self.assertEqual(self.rows(select_mmr, (NEW,)), original_mmr)
+        [archive] = self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))
+        history = json.loads(archive[0])['reversed_history']
+        self.assertEqual(history['expired_rejoin_delays'], [{'season': 'S9', 'user_id': NEW, 'rejoin_after': expired_at}])
+        with self.assertRaisesRegex(LabError, 'Wait'):
+            self.queues.join(11, NEW)
+
+    def test_expired_cooldown_without_a_reversed_result_does_not_qualify_registration(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        self.queues.join(10, NEW)
+        self.now += DROP_DELAY_SECONDS
+        self.queues.drop(10, NEW)
+        self.now += REJOIN_DELAY_SECONDS
+        with patch('v2.account_transfer.time') as clock:
+            clock.time.side_effect = lambda: self.now
+            with self.assertRaisesRegex(LabError, '(?i)history'):
+                self.preview(old=LEGACY, replace=True)
 
     def test_destination_and_source_cannot_be_combined_if_they_share_a_finished_room(self):
         self.prepare_destination_correction()
