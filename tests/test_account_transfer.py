@@ -83,6 +83,42 @@ class AccountTransferTest(unittest.TestCase):
                                        json.dumps([(NAME if i == OLD else f'P{i}', score)
                                                    for i, score in enumerate(scores, 1)]), evidence=EVIDENCE)
 
+    def submit_and_apply_fixture_table(self, last_player, *, penultimate_player='P11', replaces=None):
+        names = [*(f'P{i}' for i in range(1, 11)), penultimate_player, last_player]
+        scores = [100, 100, 90, 90, 85, 85, 80, 80, 70, 70, 67, 67]
+        table = self.store.submit_table(904, 2, json.dumps(list(zip(names, scores))),
+                                        evidence=EVIDENCE, replaces_table_id=replaces)
+        if replaces is not None:
+            preview = self.ratings.review_preview(table)
+            self.ratings.apply(table, 905, preview['digest'], review_pending=True)
+        else:
+            preview = self.ratings.preview(table, routine=True)
+            self.ratings.apply(table, 904, preview['digest'], routine=True)
+        return table
+
+    def reverse_fixture_table(self, table):
+        request = self.ratings.request_reversal(table, 905, 'Original submission listed the wrong account', EVIDENCE)
+        self.ratings.approve_reversal(request, 906, self.ratings.reversal_preview(request)['digest'])
+        return request
+
+    def prepare_destination_correction(self, *, replay=True):
+        self.seed_legacy_player()
+        self.register_replacement()
+        original = self.submit_and_apply_fixture_table('Replacement')
+        request = self.reverse_fixture_table(original)
+        if replay:
+            self.submit_and_apply_fixture_table(NAME, replaces=original)
+        return original, request
+
+    def fill_room(self, channel, roster, *, vote_user):
+        self.queues.start(channel, vote_user)
+        for uid in roster:
+            self.queues.join(channel, uid)
+        self.queues.vote(channel, vote_user, 2, interaction_id=503)
+        self.now += 60
+        self.queues.finalize_due([channel])
+        return self.queues.teams(channel)['id']
+
     def test_transfers_history_and_closed_room_without_rewriting_actors_or_balances(self):
         table_id = self.submit_table()
         self.ratings.apply(table_id, OLD, self.ratings.preview(table_id, True)['digest'], True)
@@ -218,6 +254,110 @@ class AccountTransferTest(unittest.TestCase):
         self.assertEqual(archive['country']['country_code'], 'GB')
         self.assertEqual(archive['country_audit'][0]['after_code'], 'GB')
         self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_resolved_wrong_account_placement_retains_evidence_and_source_statistics(self):
+        reversed_table, reversal = self.prepare_destination_correction()
+        source_table = self.submit_and_apply_fixture_table('Legacy player')
+        queue_id = self.fill_room(10, [*range(1, OLD), NEW], vote_user=NEW)
+        self.queues.end(10, 904, privileged=True)
+        source_stats = read_player_statistics(self.store, LEGACY)['player']
+        table_evidence = self.rows('SELECT * FROM tables WHERE id=?', (reversed_table,))
+        reversal_evidence = self.rows('SELECT * FROM table_reversal_requests WHERE id=?', (reversal,))
+        ledger = self.rows('SELECT * FROM rating_events WHERE table_id=? ORDER BY user_id', (reversed_table,))
+        original_room = self.rows('SELECT * FROM mogi_queues WHERE id=?', (queue_id,))
+        seats = self.rows('SELECT * FROM mogi_players WHERE queue_id=? ORDER BY position', (queue_id,))
+        votes = self.rows('SELECT * FROM mogi_votes WHERE queue_id=?', (queue_id,))
+        [unplaced] = self.rows('SELECT mmr,revision FROM season_ratings WHERE user_id=?', (NEW,))
+        self.assertIsNone(unplaced[0])
+        self.assertEqual(self.ratings.player_statistics(NEW)['tables'], 0)
+
+        with self.assertRaisesRegex(LabError, 'already has a Lounge profile'):
+            self.preview(old=LEGACY)
+        plan = self.preview(old=LEGACY, replace=True)
+        history = plan['replacement']['reversed_history']
+        self.assertEqual(history['table_ids'], [reversed_table])
+        self.assertEqual(history['queue_ids'], [queue_id])
+        audit = self.transfer(plan['digest'], old=LEGACY, replace=True)
+
+        self.assertEqual(self.rows('SELECT * FROM tables WHERE id=?', (reversed_table,)), table_evidence)
+        self.assertEqual(self.rows('SELECT * FROM table_reversal_requests WHERE id=?', (reversal,)), reversal_evidence)
+        self.assertEqual(self.rows('SELECT * FROM rating_events WHERE table_id=? ORDER BY user_id', (reversed_table,)), ledger)
+        self.assertEqual(self.rows('SELECT * FROM mogi_queues WHERE id=?', (queue_id,)), original_room)
+        self.assertEqual(self.rows('SELECT * FROM mogi_players WHERE queue_id=? ORDER BY position', (queue_id,)), seats)
+        self.assertEqual(self.rows('SELECT * FROM mogi_votes WHERE queue_id=?', (queue_id,)), votes)
+        current = read_player_statistics(self.store, NEW)['player']
+        self.assertEqual(current, {**source_stats, 'user_id': str(NEW), 'mkc_id': 9912,
+                                   'history': [dict(row, user_id=str(NEW)) for row in source_stats['history']]})
+        self.assertEqual([row['table_id'] for row in current['history']], [source_table])
+        saved = json.loads(self.rows('SELECT replaced_registration_json FROM account_transfers WHERE id=?', (audit,))[0][0])
+        [archived_rating] = saved['reversed_history']['season_ratings']
+        self.assertEqual((archived_rating['season'], archived_rating['user_id'], archived_rating['mmr'], archived_rating['revision']),
+                         ('S9', NEW, *unplaced))
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
+
+    def test_unfinished_correction_replay_cannot_qualify_the_destination(self):
+        self.prepare_destination_correction(replay=False)
+        with self.assertRaisesRegex(LabError, '(?i)correction|replay'):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_destination_with_a_still_applied_placement_cannot_be_replaced(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        self.submit_and_apply_fixture_table('Replacement')
+        self.assertEqual(self.ratings.player_statistics(NEW)['tables'], 1)
+        with self.assertRaises(LabError):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_destination_with_resolved_reversal_but_nonnull_rating_cannot_be_replaced(self):
+        self.prepare_destination_correction()
+        with self.store.connect() as db:
+            db.execute("UPDATE season_ratings SET mmr=4999 WHERE season='S9' AND user_id=?", (NEW,))
+        with self.assertRaisesRegex(LabError, '(?i)rating|MMR'):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_destination_in_active_queue_or_unfinished_handoff_must_wait(self):
+        self.prepare_destination_correction()
+        self.queues.join(10, NEW)
+        with self.assertRaisesRegex(LabError, '(?i)queue|room'):
+            self.preview(old=LEGACY, replace=True)
+
+        for uid in range(1, OLD):
+            self.queues.join(10, uid)
+        self.now += 60
+        self.queues.finalize_due([10])
+        room_id = self.queues.teams(10)['id']
+        self.queues.esn(10, 904, room_id)
+        with self.assertRaisesRegex(LabError, '(?i)queue|room'):
+            self.preview(old=LEGACY, replace=True)
+
+        self.queues.finish(10, room_id, 904)
+        self.assertEqual(self.preview(old=LEGACY, replace=True)['replacement']['reversed_history']['queue_ids'], [room_id])
+
+    def test_new_closed_queue_requires_refreshing_transfer_preview(self):
+        self.prepare_destination_correction()
+        previously = self.preview(old=LEGACY, replace=True)
+        self.queues.join(10, NEW)
+        self.queues.end(10, 904, privileged=True)
+        reviewed_again = self.preview(old=LEGACY, replace=True)
+        self.assertNotEqual(reviewed_again['digest'], previously['digest'])
+        with self.assertRaisesRegex(LabError, 'fresh transfer preview'):
+            self.transfer(previously['digest'], old=LEGACY, replace=True)
+
+    def test_destination_and_source_cannot_be_combined_if_they_share_a_finished_room(self):
+        self.prepare_destination_correction()
+        self.fill_room(10, [*range(1, 11), NEW, LEGACY], vote_user=NEW)
+        self.queues.end(10, 904, privileged=True)
+        with self.assertRaisesRegex(LabError, '(?i)room|queue'):
+            self.preview(old=LEGACY, replace=True)
+
+    def test_destination_and_source_cannot_be_combined_if_they_share_a_reversed_table(self):
+        self.seed_legacy_player()
+        self.register_replacement()
+        original = self.submit_and_apply_fixture_table('Replacement', penultimate_player='Legacy player')
+        self.reverse_fixture_table(original)
+        self.submit_and_apply_fixture_table(NAME, replaces=original)
+        with self.assertRaisesRegex(LabError, '(?i)table'):
+            self.preview(old=LEGACY, replace=True)
 
     def test_original_explicit_flag_clear_wins_over_automatic_replacement_flag(self):
         self.seed_legacy_player()

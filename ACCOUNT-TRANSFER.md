@@ -8,12 +8,12 @@
    /change_discord_account old_discord_id:<old numeric ID> new_account:@NewAccount reason:<why>
    ```
 
-   If the new account already verified but hasn't played, add `replace_unused_profile:True`. The bot checks both accounts before showing the preview. It can replace a registration with no independent play or moderation history; it cannot merge two active profiles. If the new profile has saved match or rating history, restrictions, manual flag changes, a conflicting MKCentral link, or other records that block the transfer, leave both accounts in place and review the rejection with staff.
+   If the new account already verified, add `replace_unused_profile:True`. The bot can replace an unused registration, or one whose only results were reversed through completed corrections and no longer count toward its MMR. For that second case, its Mogi rooms must be closed and finished. Applied results, remaining ratings, active queues, overlapping rosters, restrictions, manual flag changes, and a conflicting MKCentral link can still block the transfer. If the bot refuses, leave both accounts in place and review the reason with staff.
 
-   Opening the private preview makes no changes. Check the Discord IDs, the name that will stay, and the MKCentral link shown, then click **Confirm same player**. Only the staff member who opened the preview can confirm.
+   Opening the private preview makes no changes. Check the Discord IDs, the name that will stay, and the MKCentral link. If applicable, check the reversed table IDs and the number of closed mogis against staff records. Then click **Confirm same player**. Only the staff member who opened the preview can confirm.
 
 The transfer keeps the player's verification, match history, MMR, flag, strikes, and saved Lounge restrictions together. The website picks up the change on its next refresh. The bot removes its managed Lounge rank and verification roles from the old account and syncs the new account's managed roles and nickname. Staff, Reporter, and other Discord permissions are not copied.
 
-When replacing an unused registration, the original Lounge name and statistics stay. If the original profile has no MKCentral link, the transfer can keep the link verified on the new account, along with its automatic MKCentral flag if the original profile has no saved flag preference. The bot keeps an audit record of the replaced registration.
+When replacing an eligible registration, the original Lounge name, statistics, and MMR stay. Reversed tables and closed Mogi records remain available for audit; the transfer does not apply any of their MMR. If the original profile has no MKCentral link, the transfer can keep the link verified on the new account, along with its automatic MKCentral flag if the original profile has no saved flag preference. The bot keeps an audit record of the replaced registration.
 
 If the bot says Discord cleanup or synchronization is pending, the transfer is already saved. Staff can retry with `/fix_roles member:@NewAccount` after addressing any Discord permissions or role hierarchy issue. Do not run the transfer again.
