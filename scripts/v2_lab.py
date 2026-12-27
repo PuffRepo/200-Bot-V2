@@ -24,6 +24,7 @@ from v2.table_publication import TablePublisher
 from v2.moderation import Moderation
 from v2.account_identity import same_player
 from v2.account_transfer import AccountTransfers
+from v2.restricted_chat import RestrictedChat
 from v2.loss_reductions import LossReductions
 from v2.score_swaps import ScoreSwaps
 from v2.flag_requests import FlagRequests,country_choices,country_label
@@ -81,7 +82,8 @@ async def serve_lab(token: str, runtime=None) -> int:
         raise ValueError("V2_LAB_REPORTER_ROLE_ID must be a positive numeric role ID.")
     intents = discord.Intents.none()
     intents.guilds = True
-    intents.guild_messages = mogi_enabled
+    intents.guild_messages = mogi_enabled or runtime is not None
+    restricted_chat = RestrictedChat(LAB_GUILD_ID,runtime['roles']['chat_restricted']) if runtime else None
     bot = discord.Bot(
         intents=intents,
         debug_guilds=[LAB_GUILD_ID],
@@ -326,7 +328,7 @@ async def serve_lab(token: str, runtime=None) -> int:
         return lab_channel(ctx) and (ctx.author.guild_permissions.manage_guild or bool(runtime and any(r.id in runtime['roles']['staff'] for r in ctx.author.roles)))
 
     def is_loungeless(member):
-        # Restricted is a Discord chat mute; only Loungeless blocks Lounge access here.
+        # Restricted limits direct chat; only Loungeless blocks Lounge play here.
         return bool(runtime and any(role.id==runtime['roles']['loungeless'] for role in member.roles))
 
     def is_chat_restricted(member):
@@ -1151,20 +1153,23 @@ async def serve_lab(token: str, runtime=None) -> int:
                                                             is_loungeless,phrases,
                                                             name=command_name('v2say'),aliases=('s',) if production else ()))
 
-            @bot.event
-            async def on_message(message: discord.Message):
-                if (message.guild is None or message.guild.id != LAB_GUILD_ID
-                        or message.channel.id not in mogi_routes or message.author.bot
-                        or message.webhook_id is not None
-                        or message.type not in (discord.MessageType.default, discord.MessageType.reply)
-                        or (runtime and (not hasattr(message.author,'roles') or is_loungeless(message.author)))):
-                    return
-                # A Discord event's timestamp is enough; message text is never needed.
-                try:
-                    await asyncio.to_thread(queues.record_chat, message.channel.id, message.author.id,
-                                            posted_at=message.created_at.timestamp())
-                except sqlite3.Error as error:
-                    print(f'MOGI QUEUE: chat check-in failed ({type(error).__name__}).',flush=True)
+    if restricted_chat or mogi_routes:
+        @bot.event
+        async def on_message(message: discord.Message):
+            if restricted_chat and await restricted_chat.handle(message):
+                return  # An attempted free-text post cannot renew a Restricted queue seat.
+            if (message.guild is None or message.guild.id != LAB_GUILD_ID
+                    or message.channel.id not in mogi_routes or message.author.bot
+                    or message.webhook_id is not None
+                    or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+                    or (runtime and (not hasattr(message.author,'roles') or is_loungeless(message.author)))):
+                return
+            # A Discord event's timestamp is enough; message text is never needed.
+            try:
+                await asyncio.to_thread(queues.record_chat, message.channel.id, message.author.id,
+                                        posted_at=message.created_at.timestamp())
+            except sqlite3.Error as error:
+                print(f'MOGI QUEUE: chat check-in failed ({type(error).__name__}).',flush=True)
 
     async def mogi_maintenance():
         retries={}
@@ -1256,6 +1261,8 @@ async def serve_lab(token: str, runtime=None) -> int:
                 perms=destination.permissions_for(destination.guild.me)
                 if not (perms.view_channel and perms.send_messages):
                     raise LabError('Bot cannot view or send messages in the queue channel.')
+                if restricted_chat and not perms.manage_messages:
+                    print(f'RESTRICTED CHAT: Manage Messages is missing in queue channel {cid}.',flush=True)
             except (discord.HTTPException,LabError) as error:
                 print(f'MOGI QUEUE: channel {cid} unavailable ({type(error).__name__}); route disabled.',flush=True)
                 del mogi_routes[cid]

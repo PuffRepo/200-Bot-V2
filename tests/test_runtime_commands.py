@@ -101,6 +101,7 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
             msg=Chat()
             msg.guild=guild
             msg.author=author
+            msg.delete=AsyncMock()
             with patch.object(queues,'record_chat') as activity:
                 await callback(msg)
                 activity.assert_called_once_with(200,123,posted_at=1700000020)
@@ -126,9 +127,25 @@ class RuntimeCommandsTest(unittest.IsolatedAsyncioTestCase):
                 msg.type=discord.MessageType.reply
                 author.roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]
                 await callback(msg)
-                activity.assert_called_once_with(200,123,posted_at=1700000020)
+                msg.delete.assert_awaited_once_with()
+                activity.assert_not_called()
 
         with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'1','LOUNGE_MOGI_QUEUE_TIERS':'tier-all'}):
+            await self.construct('production',exercise)
+
+    async def test_restricted_chat_enforcement_does_not_depend_on_mogi_queues(self):
+        import discord
+
+        async def exercise(bot,runtime):
+            self.assertTrue(bot.intents.guild_messages)
+            self.assertFalse(bot.intents.message_content)
+            message=SimpleNamespace(guild=SimpleNamespace(id=runtime['guild_id']),channel=SimpleNamespace(id=800),
+                type=discord.MessageType.default,webhook_id=None,delete=AsyncMock(),
+                author=SimpleNamespace(bot=False,roles=[SimpleNamespace(id=runtime['roles']['chat_restricted'])]))
+            await bot.on_message(message)
+            message.delete.assert_awaited_once_with()
+
+        with patch.dict(os.environ,{'LOUNGE_MOGI_QUEUE_ENABLED':'0'}):
             await self.construct('production',exercise)
 
     async def test_mogi_aliases_preserve_access_and_dispatch_to_the_shared_roster(self):
