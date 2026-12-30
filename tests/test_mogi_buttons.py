@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 import importlib.util
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import time
 import unittest
@@ -71,17 +73,117 @@ class MogiButtonsTest(unittest.IsolatedAsyncioTestCase):
     async def test_four_clickable_format_options_send_private_votes_for_the_exact_room_and_round(self):
         view = self.vote_view()
         by_label = {button.label: button for button in view.children}
-        self.assertEqual(set(by_label), {'FFA', '2v2', '3v3', '4v4'})
+        self.assertEqual(set(by_label), {'FFA (0)', '2v2 (0)', '3v3 (0)', '4v4 (0)'})
         self.assertEqual(len({button.custom_id for button in view.children}), 4)
         for label, size in (('FFA', 1), ('2v2', 2), ('3v3', 3), ('4v4', 4)):
             with self.subTest(format=label):
                 interaction = self.make_interaction()
-                await by_label[label].callback(interaction)
+                await by_label[f'{label} (0)'].callback(interaction)
                 self.queues.vote.assert_called_with(200, self.actor.id, size, queue_id=11, vote_round=4,
                                                     interaction_id=interaction.id)
                 interaction.response.defer.assert_awaited_once_with()
                 interaction.followup.send.assert_awaited_once_with(f'Vote recorded: {label}.', ephemeral=True)
         self.assertEqual(self.queues.vote.call_count, 4)
+
+    def live_vote(self):
+        from v2.lab_ratings import LabRatings
+        from v2.lab_store import LabStore
+        from v2.mogi_queue import MogiQueues
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = LabStore(Path(directory.name) / 'live-vote.sqlite3')
+        LabRatings(store)
+        queues = MogiQueues(store)
+        with store.connect() as db:
+            db.executemany('INSERT INTO players(user_id,name,verified_by) VALUES (?,?,900)',
+                           [(uid, f'Player {uid}') for uid in range(101,113)])
+        for uid in range(101,113):
+            queues.join(200, uid)
+        full_state = queues.lineup(200)
+        message = SimpleNamespace(id=500, edit=AsyncMock())
+        channel = SimpleNamespace(id=200, guild=SimpleNamespace(id=100), send=AsyncMock(return_value=message),
+                                  get_partial_message=Mock(return_value=message))
+        return queues, full_state, channel, message
+
+    async def publish_vote(self, queues, channel, state, kind, boards):
+        from v2.mogi_discord import publish_mogi_update
+
+        bot = SimpleNamespace(get_channel=Mock(return_value=channel))
+        with patch('v2.mogi_discord.discord.TextChannel', SimpleNamespace):
+            return await publish_mogi_update(bot,100,self.routes,queues,state,kind,
+                                             restricted=lambda user: user.restricted, vote_boards=boards)
+
+    def vote_labels(self, view):
+        self.addCleanup(view.stop)
+        return [button.label for button in view.children]
+
+    async def test_live_tally_edits_original_post_after_button_and_slash_votes(self):
+        import discord
+        from v2.mogi_discord import register_mogi
+
+        queues, stale_full, channel, message = self.live_vote()
+        boards = {}
+        # A fast player can run /vote before Discord has the full notice.
+        queues.vote(200,101,2,interaction_id=1)
+        self.assertEqual(await self.publish_vote(queues,channel,stale_full,'full',boards),message.id)
+        original = channel.send.await_args.kwargs['view']
+        button_ids = [button.custom_id for button in original.children]
+        self.assertEqual(self.vote_labels(original), ['FFA (0)','2v2 (1)','3v3 (0)','4v4 (0)'])
+        queues.mark_delivered(stale_full,'full',message_id=message.id)
+
+        await original.children[0].callback(self.interaction)
+        [(kind, tally)] = queues.finalize_due([200])
+        self.assertEqual(kind,'vote_tally')
+        self.assertEqual(tally['vote_message_id'],message.id)
+        # Another vote lands between the worker's read and the edit.
+        queues.vote(200,102,3,interaction_id=2)
+        await self.publish_vote(queues,channel,tally,kind,boards)
+        updated = message.edit.await_args.kwargs['view']
+        self.assertEqual(self.vote_labels(updated), ['FFA (1)','2v2 (0)','3v3 (1)','4v4 (0)'])
+        self.assertEqual([button.custom_id for button in updated.children],button_ids)
+        self.assertTrue(self.interaction.followup.send.await_args.kwargs['ephemeral'])
+
+        bot = discord.Bot()
+        self.addAsyncCleanup(bot.close)
+        commands = register_mogi(bot,queues,100,self.routes,lambda user:user.restricted,lambda _:False)
+        slash_vote = next(command.callback for command in commands if command.name=='vote')
+        self.interaction.id += 1
+        await slash_vote(self.ctx,4)
+        await self.publish_vote(queues,channel,queues.lineup(200),'vote_tally',boards)
+        self.assertEqual(self.vote_labels(message.edit.await_args.kwargs['view']),
+                         ['FFA (0)','2v2 (0)','3v3 (1)','4v4 (1)'])
+        self.interaction.id += 1
+        await slash_vote(self.ctx,4)
+        await self.publish_vote(queues,channel,queues.lineup(200),'vote_tally',boards)
+        self.assertEqual(message.edit.await_count,2)
+        channel.send.assert_awaited_once()
+
+    async def test_vote_tally_after_restart_respects_round_and_message_and_never_reposts_on_404(self):
+        queues, full, channel, message = self.live_vote()
+        await self.publish_vote(queues,channel,full,'full',{})
+        self.vote_labels(channel.send.await_args.kwargs['view'])
+        queues.mark_delivered(full,'full',message_id=message.id)
+        queues.vote(200,101,3,interaction_id=1)
+        tally = queues.lineup(200)
+        restarted = {}
+
+        for field in ('id','vote_round','vote_message_id'):
+            with self.subTest(stale=field):
+                await self.publish_vote(queues,channel,{**tally,field:tally[field]+1},'vote_tally',restarted)
+        message.edit.assert_not_awaited()
+
+        await self.publish_vote(queues,channel,tally,'vote_tally',restarted)
+        channel.get_partial_message.assert_called_with(message.id)
+        self.assertEqual(self.vote_labels(message.edit.await_args.kwargs['view']),
+                         ['FFA (0)','2v2 (0)','3v3 (1)','4v4 (0)'])
+        queues.vote(200,101,4,interaction_id=2)
+        message.edit.side_effect = self.discord_not_found(10008)
+        await self.publish_vote(queues,channel,queues.lineup(200),'vote_tally',restarted)
+        queues.vote(200,101,2,interaction_id=3)
+        await self.publish_vote(queues,channel,queues.lineup(200),'vote_tally',restarted)
+        self.assertEqual(message.edit.await_count,2)
+        channel.send.assert_awaited_once()
 
     async def test_vote_button_rejects_wrong_guild_wrong_channel_and_restricted_players(self):
         button = self.vote_view().children[0]

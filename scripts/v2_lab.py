@@ -1173,8 +1173,9 @@ async def serve_lab(token: str, runtime=None) -> int:
 
     async def mogi_maintenance():
         retries={}
+        vote_boards={}
         async def deliver(kind,state):
-            revision_fields={'full':('vote_round',),'teams':('team_revision',),'threshold':('needed',),
+            revision_fields={'full':('vote_round',),'vote_tally':('vote_round',),'teams':('team_revision',),'threshold':('needed',),
                              'inactive':('removal_id',),'reminder':('user_id','touched_at')}
             revision=tuple(state[f] for f in revision_fields.get(kind,()))
             key=(kind,state['id'],revision)
@@ -1182,15 +1183,16 @@ async def serve_lab(token: str, runtime=None) -> int:
                 return
             try:
                 message_id=await asyncio.wait_for(publish_mogi_update(bot,LAB_GUILD_ID,mogi_routes,queues,state,kind,
-                                                          restricted=is_loungeless,table_command=command_name('v2table')),timeout=10)
+                                                          restricted=is_loungeless,table_command=command_name('v2table'),
+                                                          vote_boards=vote_boards),timeout=10)
                 if kind=='reminder':
                     if message_id:  # Only an actual Discord post starts the five-minute grace period.
                         await asyncio.to_thread(queues.mark_delivered,state,kind,message_id=message_id)
-                elif message_id is not None:  # 0 acknowledges a superseded notice without a post.
-                    await asyncio.to_thread(queues.mark_delivered,state,kind)
+                elif kind!='vote_tally' and message_id is not None:
+                    await asyncio.to_thread(queues.mark_delivered,state,kind,message_id=message_id)
                 retries.pop(key,None)
             except Exception as error:
-                retries[key]=asyncio.get_running_loop().time()+30
+                retries[key]=asyncio.get_running_loop().time()+(5 if kind=='vote_tally' else 30)
                 print(f"MOGI QUEUE: {kind} post for #{state['id']} pending ({type(error).__name__}).",flush=True)
         while True:
             try:

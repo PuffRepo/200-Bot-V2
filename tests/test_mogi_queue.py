@@ -186,6 +186,59 @@ class MogiQueueTest(unittest.TestCase):
         self.assertFalse(stale['vote_recorded'])
         self.assertEqual(stale['vote_counts'],{1:0,2:0,3:0,4:1})
 
+    def test_live_vote_tally_message_and_switched_votes_survive_restart(self):
+        self.fill()
+        [(kind, full)] = self.queues.finalize_due([10])
+        self.assertEqual(kind,'full')
+        self.queues.mark_delivered(full,'full',message_id=False)
+        self.assertEqual(self.queues.finalize_due([10])[0][0],'full')
+        message_id = 2**60
+        self.queues.mark_delivered(full,'full',message_id=message_id)
+        self.queues.vote(10,1,1,interaction_id=message_id+2)
+        self.queues.vote(10,1,4,interaction_id=message_id+3)
+        self.queues.vote(10,2,2,interaction_id=message_id+4)
+
+        self.queues = self.make_queue()
+        [(kind,tally)] = self.queues.finalize_due([10])
+        self.assertEqual(kind,'vote_tally')
+        self.assertEqual(tally['vote_message_id'],message_id)
+        self.assertEqual(tally['vote_counts'],{1:0,2:1,3:0,4:1})
+        self.assertEqual(tally['full_sent'],full['vote_round'])
+        self.queues.mark_delivered(tally,'vote_tally')
+        self.assertEqual(self.queues.finalize_due([10]),[(kind,tally)])
+        self.now = full['vote_deadline']
+        [(kind, _)] = self.queues.finalize_due([10])
+        self.assertEqual(kind,'teams')
+
+    def test_live_vote_tally_column_migration_keeps_legacy_deliveries(self):
+        full = self.fill()
+        self.queues.mark_delivered(full,'full')
+        self.queues.vote(10,1,3)
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE mogi_queues DROP COLUMN vote_message_id')
+        self.queues = self.make_queue()
+        state = self.queues.lineup(10)
+        self.assertEqual(state['vote_counts'][3],1)
+        self.assertEqual(state['full_sent'],full['vote_round'])
+        self.assertIsNone(state['vote_message_id'])
+        self.assertEqual(self.queues.finalize_due([10]),[])
+
+    def test_old_or_duplicate_full_delivery_cannot_relink_active_poll(self):
+        first = self.fill(count=13)
+        self.queues.mark_delivered(first,'full',message_id=501)
+        second = self.queues.remove(10,1)
+        self.assertEqual(second['vote_round'],first['vote_round']+1)
+        self.assertIsNone(second['vote_message_id'])
+        self.queues.mark_delivered(first,'full',message_id=502)
+        [(kind,notice)] = self.queues.finalize_due([10])
+        self.assertEqual(kind,'full')
+        self.assertIsNone(notice['vote_message_id'])
+        self.queues.mark_delivered(notice,'full',message_id=503)
+        self.queues.mark_delivered(notice,'full',message_id=504)
+        [(kind,tally)] = self.queues.finalize_due([10])
+        self.assertEqual(kind,'vote_tally')
+        self.assertEqual(tally['vote_message_id'],503)
+
     def test_vote_interaction_ids_ignore_duplicate_and_out_of_order_delivery(self):
         state=self.fill(count=13)
         context={'queue_id':state['id'],'vote_round':state['vote_round']}

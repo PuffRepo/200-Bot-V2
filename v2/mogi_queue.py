@@ -57,6 +57,7 @@ class MogiQueues:
                     full_at INTEGER, vote_deadline INTEGER,
                     vote_round INTEGER NOT NULL DEFAULT 0,
                     full_sent INTEGER NOT NULL DEFAULT 0,
+                    vote_message_id INTEGER,
                     team_size INTEGER, teams TEXT, team_ratings TEXT,
                     team_revision INTEGER NOT NULL DEFAULT 0,
                     teams_sent INTEGER NOT NULL DEFAULT 0,
@@ -119,8 +120,11 @@ class MogiQueues:
             """)
             # Preserve existing waiting entries when deploying over an earlier queue schema.
             db.execute('BEGIN IMMEDIATE')
-            if 'team_ratings' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_queues)')}:
+            queue_columns = {r['name'] for r in db.execute('PRAGMA table_info(mogi_queues)')}
+            if 'team_ratings' not in queue_columns:
                 db.execute('ALTER TABLE mogi_queues ADD COLUMN team_ratings TEXT')
+            if 'vote_message_id' not in queue_columns:
+                db.execute('ALTER TABLE mogi_queues ADD COLUMN vote_message_id INTEGER')
             if 'interaction_id' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_votes)')}:
                 db.execute('ALTER TABLE mogi_votes ADD COLUMN interaction_id INTEGER')
             if 'sent_at' not in {r['name'] for r in db.execute('PRAGMA table_info(mogi_inactivity_reminders)')}:
@@ -217,7 +221,7 @@ class MogiQueues:
     def _start_vote(db, queue_id, now):
         db.execute('DELETE FROM mogi_votes WHERE queue_id=?', (queue_id,))
         db.execute("""UPDATE mogi_queues SET state='full',full_at=?,vote_deadline=?,vote_round=vote_round+1,
-                      team_size=NULL,teams=NULL,team_ratings=NULL,activity=? WHERE id=?""",
+                      vote_message_id=NULL,team_size=NULL,teams=NULL,team_ratings=NULL,activity=? WHERE id=?""",
                    (now,now+VOTE_SECONDS,now,queue_id))
 
     def join(self, channel_id, user_id, *, expected_queue_id=None, can_host=False):
@@ -669,15 +673,22 @@ class MogiQueues:
             for q in db.execute("SELECT * FROM mogi_queues WHERE season=? AND state='full' ORDER BY id", (season,)):
                 if q['channel_id'] not in channels:
                     continue
-                if q['vote_deadline'] is not None and q['full_sent'] < q['vote_round']:
-                    pending.append(('full',self._state(db,q['id'])))
-                if q['teams'] and q['teams_sent'] < q['team_revision']:
+                if q['vote_deadline'] is not None and q['vote_deadline'] > now:
+                    if q['full_sent'] < q['vote_round']:
+                        pending.append(('full',self._state(db,q['id'])))
+                    elif q['vote_message_id'] is not None:
+                        pending.append(('vote_tally',self._state(db,q['id'])))
+                elif q['teams'] and q['teams_sent'] < q['team_revision']:
                     pending.append(('teams',self._state(db,q['id'])))
             return pending
 
     def mark_delivered(self, state, kind, *, message_id=None):
         if kind=='reminder' and (type(message_id) is not int or message_id<=0):
             return  # A skipped or failed send must not start the grace period.
+        if kind=='vote_tally':
+            return  # Refreshing labels has no durable side effect.
+        if kind=='full' and message_id is not None and (type(message_id) is not int or not 0<message_id<2**63):
+            return
         with self._transaction() as (db, now):
             if kind=='threshold':
                 db.execute('UPDATE mogi_thresholds SET delivered=1 WHERE queue_id=? AND needed=?',
@@ -698,8 +709,13 @@ class MogiQueues:
                             now-WARN_AFTER_SECONDS,self._season(db)))
             elif kind=='closed':
                 db.execute('UPDATE mogi_auto_closures SET delivered=1 WHERE queue_id=?',(state['id'],))
+            elif kind=='full':
+                # An old or duplicate acknowledgement must not relink a round.
+                db.execute('''UPDATE mogi_queues SET full_sent=?,vote_message_id=COALESCE(vote_message_id,?)
+                              WHERE id=? AND vote_round=? AND season=? AND state='full' AND vote_deadline>?''',
+                           (state['vote_round'],message_id,state['id'],state['vote_round'],self._season(db),now))
+            elif kind=='teams':
+                db.execute('UPDATE mogi_queues SET teams_sent=? WHERE id=? AND team_revision=?',
+                           (state['team_revision'],state['id'],state['team_revision']))
             else:
-                fields = {'full':('full_sent','vote_round'), 'teams':('teams_sent','team_revision')}
-                column, revision = fields[kind]
-                db.execute(f'UPDATE mogi_queues SET {column}=? WHERE id=? AND {revision}=?',
-                           (state[revision],state['id'],state[revision]))
+                raise KeyError(kind)
