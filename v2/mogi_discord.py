@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 from io import BytesIO
 import json
 import time
@@ -115,6 +116,11 @@ def _vote_receipt(state, size):
             else 'Your latest vote is already recorded.')
 
 
+def _vote_tally(state):
+    counts=state.get('vote_counts', {})
+    return tuple(counts.get(size, 0) for size in FORMAT_NAMES)
+
+
 class VoteButtons(discord.ui.View):
     def __init__(self, queues, guild_id, state, restricted):
         super().__init__(timeout=max(1, state['vote_deadline']-time.time()))
@@ -168,15 +174,59 @@ class VoteButtons(discord.ui.View):
                     report_unavailable('confirmation',error.code,result)
             return on_vote
 
-        for size, label in FORMAT_NAMES.items():
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary,
+        for (size,label), count in zip(FORMAT_NAMES.items(), _vote_tally(state)):
+            button = discord.ui.Button(label=f'{label} ({count})', style=discord.ButtonStyle.primary,
                                        custom_id=f'mogi-vote:{queue_id}:{round_id}:{size}')
             button.callback = vote_callback(size)
             self.add_item(button)
 
+    def update_tally(self, tally):
+        for label, button, count in zip(FORMAT_NAMES.values(), self.children, tally):
+            button.label=f'{label} ({count})'
+
+
+@dataclass
+class _VoteDisplay:
+    key: tuple[int,int,int]
+    tally: tuple[int,...] | None
+    view: VoteButtons | None
+    missing: bool = False
+
+
+async def _refresh_vote_buttons(queues, guild_id, channel, state, restricted, vote_boards):
+    key=(state['id'],state['vote_round'],state['vote_message_id'])
+    previous=vote_boards.get(channel.id)
+    previous=previous if previous and previous.key==key else None
+    if previous and (previous.missing or previous.tally==_vote_tally(state)):
+        return 0  # Missing poll or no change since the last successful edit.
+    try:
+        latest=await asyncio.to_thread(queues.lineup,channel.id)
+    except LabError:
+        return None  # The queue closed before this poll could be refreshed.
+    if (latest['id'],latest['vote_round'],latest.get('vote_message_id'))!=key or (
+            latest['state']!='full' or not latest['vote_deadline'] or latest['vote_deadline']<=time.time()):
+        return None
+    tally=_vote_tally(latest)
+    if previous and previous.tally==tally:
+        return 0
+    view=previous.view if previous and previous.view and not previous.view.is_finished() else VoteButtons(
+        queues,guild_id,latest,restricted)
+    view.timeout=max(1,latest['vote_deadline']-time.time())
+    view.update_tally(tally)
+    # After a timeout the server may have accepted the edit. Recheck even if
+    # the next tally matches the one displayed before the attempted update.
+    vote_boards[channel.id]=_VoteDisplay(key,None,view)
+    try:
+        await channel.get_partial_message(key[2]).edit(view=view)
+    except discord.NotFound:
+        vote_boards[channel.id]=_VoteDisplay(key,None,None,missing=True)
+        return 0  # Do not repost a poll that a moderator deleted; /vote still works.
+    vote_boards[channel.id]=_VoteDisplay(key,tally,view)
+    return 0
+
 
 async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restricted=lambda _:False,
-                              table_command='table', checkin_command=None):
+                              table_command='table', checkin_command=None, vote_boards=None):
     """Deliver a worker-claimed update; the worker records the returned message ID."""
     channel_id = state['channel_id']
     route = routes.get(channel_id)
@@ -185,6 +235,9 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
     channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
     if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild_id:
         raise LabError('Mogi queue destination must be a text channel in the configured Lounge guild.')
+    if kind == 'vote_tally':
+        return await _refresh_vote_buttons(queues,guild_id,channel,state,restricted,
+                                           vote_boards if vote_boards is not None else {})
     if kind == 'reminder':
         if not await asyncio.to_thread(queues.reminder_current,state):
             return 0
@@ -239,6 +292,9 @@ async def publish_mogi_update(bot, guild_id, routes, queues, state, kind, restri
         if state['vote_deadline'] > time.time():
             options['view'] = VoteButtons(queues, guild_id, state, restricted)
         message = await channel.send(text, allowed_mentions=mentions, **options)
+        if vote_boards is not None and 'view' in options:
+            key=(state['id'],state['vote_round'],message.id)
+            vote_boards[channel_id]=_VoteDisplay(key,_vote_tally(state),options['view'])
     else:
         text, options = _teams(state, route['submission_channel_id'], table_command)
         message = await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **options)
